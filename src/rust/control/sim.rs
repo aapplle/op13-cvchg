@@ -321,6 +321,8 @@ enum DisturbanceKind {
     PlcBypass,
     /// Adapter thermal throttle capping actual bus current until `TIMER_RESET`.
     AdapterThrottle { cap_bus_ma: f64 },
+    /// Persistent adapter thermal saturation that stays capped even across `TIMER_RESET`.
+    PersistentAdapterThrottle { cap_bus_ma: f64 },
     /// External thermal ramp (e.g. heavy gaming or cold outdoor recovery).
     ExternalHeatRate { d_temp_01c_per_s: f64 },
     /// Protocol switch (e.g. UFCS 15 -> PPS 8).
@@ -425,8 +427,8 @@ struct SimReport {
     cp_ovp_trips: usize,
     bus_drop_events: usize,
     timer_reset_events: usize,
-    svooc_tr_verify_ok_events: usize,
-    svooc_tr_latch_events: usize,
+    tr_verify_ok_events: usize,
+    tr_latch_events: usize,
     high_temp_releases: usize,
     high_temp_resumes: usize,
     low_temp_holds: usize,
@@ -679,6 +681,9 @@ impl SimPlant {
                             if self.throttle_cleared_at_s < d.start_s {
                                 throttle_cap = Some(cap_bus_ma);
                             }
+                        }
+                        DisturbanceKind::PersistentAdapterThrottle { cap_bus_ma } => {
+                            throttle_cap = Some(cap_bus_ma);
                         }
                         DisturbanceKind::ExternalHeatRate { d_temp_01c_per_s } => {
                             ext_heat_rate += d_temp_01c_per_s;
@@ -1170,10 +1175,10 @@ fn run_closed_loop_sim(sc: &SimScenario) -> SimReport {
                         rep.terminated = true;
                     } else if msg.contains("cap invalid -> release") {
                         rep.saw_cap_invalid_release = true;
-                    } else if msg.starts_with("SVOOC_TR_VERIFY ok ") {
-                        rep.svooc_tr_verify_ok_events += 1;
-                    } else if msg.starts_with("SVOOC_TR_LATCH ") {
-                        rep.svooc_tr_latch_events += 1;
+                    } else if msg.starts_with("TR_VERIFY ok ") {
+                        rep.tr_verify_ok_events += 1;
+                    } else if msg.starts_with("TR_LATCH ") {
+                        rep.tr_latch_events += 1;
                     }
                 }
                 TickEvent::TimerReset(_) => {
@@ -1280,6 +1285,11 @@ fn sim_01_op13_100w_ufcs_ramp_throttle_timer_reset_and_terminate() {
     assert!(
         rep.timer_reset_events >= 1,
         "100W UFCS adapter throttle must trigger TIMER_RESET, rep={:?}",
+        rep
+    );
+    assert_eq!(
+        rep.tr_latch_events, 0,
+        "healthy 100W UFCS reset must not falsely latch TR, rep={:?}",
         rep
     );
     assert_eq!(rep.failsafe_events, 0, "healthy 100W UFCS must have 0 FAILSAFE");
@@ -2344,11 +2354,51 @@ fn sim_28_pkj110_svooc_3min_adapter_throttle_vooc_disable_reset() {
         rep
     );
     assert_eq!(
-        rep.svooc_tr_verify_ok_events, 1,
+        rep.tr_verify_ok_events, 1,
         "SVOOC reset must recover >=90% pre-peak and hold 60s, rep={:?}",
         rep
     );
-    assert_eq!(rep.svooc_tr_latch_events, 0);
+    assert_eq!(rep.tr_latch_events, 0);
+    assert_eq!(rep.failsafe_events, 0);
+    assert_eq!(rep.bus_drop_events, 0);
+}
+
+#[test]
+fn sim_29_pms110_ufcs_thermal_saturation_tr_verify_latch() {
+    // OnePlus Ace 7 Pro (PMS110, 1S 9000mAh + active cooling fan):
+    // Battery stays cool (~41-42°C) while charger thermally saturates at 5900mA bus current.
+    // Unified UFCS TrVerify must allow the 1st TIMER_RESET, detect no recovery within 40s,
+    // emit TR_LATCH, and suppress all further futile resets for the remainder of the session.
+    let (_pol, cfg, _caps) = policy_and_config_for_model("PMS110");
+    let mut sc = SimScenario::base_op13(15, 100_000);
+    sc.model = "PMS110";
+    sc.cell_capacity_mah = 9000.0;
+    sc.base_r_mohm = 22.0;
+    sc.start_soc = 20.0;
+    sc.start_temp_01c = 300.0;
+    sc.ambient_temp_01c = 250.0;
+    sc.thermal_cfg.tau_amb_s = 120.0; // active built-in fan keeps pack well below 46°C thermal target
+    sc.duration_s = 650.0;
+    sc.cfg_override = Some(cfg);
+    sc.disturbances.push(SimDisturbance {
+        start_s: 185.0,
+        end_s: 650.0,
+        kind: DisturbanceKind::PersistentAdapterThrottle { cap_bus_ma: 5900.0 },
+    });
+
+    let rep = run_closed_loop_sim(&sc);
+    assert_eq!(rep.engage_count, 1, "PMS110 UFCS must stay cleanly engaged, rep={:?}", rep);
+    assert_eq!(
+        rep.timer_reset_events, 1,
+        "thermally saturated UFCS must latch after 1st ineffective reset instead of looping 4-5x, rep={:?}",
+        rep
+    );
+    assert_eq!(
+        rep.tr_latch_events, 1,
+        "40s non-recovery under persistent 5.9A thermal saturation must emit TR_LATCH, rep={:?}",
+        rep
+    );
+    assert_eq!(rep.tr_verify_ok_events, 0);
     assert_eq!(rep.failsafe_events, 0);
     assert_eq!(rep.bus_drop_events, 0);
 }

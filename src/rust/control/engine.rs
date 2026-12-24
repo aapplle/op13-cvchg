@@ -18,8 +18,8 @@ use crate::control::thresholds::{
     compute_eff_thresholds_full, effective_temp_bounds_with_svooc, eval_timer_reset_throttle,
     need_ladder_hook, should_conservative_engage, timer_reset_floor, EffThresholds,
     FullTermOutcome, FullTermSample, FullTermTracker, KernelSafetyParseResult,
-    KernelSafetyShadowTracker, SustainedPeakTracker, SvoocStat, SvoocTrVerify,
-    SvoocTrVerifyOutcome, TempBounds, TfgStat, WarmStat,
+    KernelSafetyShadowTracker, SustainedPeakTracker, SvoocStat, TempBounds, TfgStat, TrVerify,
+    TrVerifyOutcome, WarmStat,
 };
 use crate::device::{DevicePolicy, PlatformCaps};
 use crate::power::{cap_for_proto_req, ProtoCapReq};
@@ -451,10 +451,10 @@ pub struct SessionMemory {
     pub drop_soc_ref: i64,
     pub drop_temp_ref: i64,
     pub timer_reset_count: i64,
-    /// Session latch disabling SVOOC `VOOC_DISABLE` Timer Reset after a failed reset or relapse.
-    pub svooc_tr_latched: bool,
-    /// Active post-`VOOC_DISABLE` recovery/hold verifier (Stage 4).
-    pub svooc_tr_verify: Option<SvoocTrVerify>,
+    /// Session latch disabling on-demand Timer Reset (UFCS / AP-SVOOC) after a failed reset or relapse.
+    pub tr_latched: bool,
+    /// Active post-`TIMER_RESET` recovery/hold verifier shared across UFCS and AP-SVOOC.
+    pub tr_verify: Option<TrVerify>,
     pub proto_lost_hits: i64,
     pub failsafe_trip_count: u8,
     pub ovp_cap_ma: Option<BusMa>,
@@ -657,9 +657,9 @@ impl ControlEngine {
         self.write_fail = true;
     }
 
-    pub fn latch_svooc_tr_unavailable(&mut self) {
-        self.session.svooc_tr_latched = true;
-        self.session.svooc_tr_verify = None;
+    pub fn latch_tr_unavailable(&mut self) {
+        self.session.tr_latched = true;
+        self.session.tr_verify = None;
     }
 
     pub fn on_clear_chg_disable_failed(&mut self) {
@@ -1037,7 +1037,7 @@ impl ControlEngine {
         self.phase = next;
         self.write_fail = false;
         self.last_chgtype = 0;
-        self.session.svooc_tr_verify = None;
+        self.session.tr_verify = None;
         self.session.thermal.hist.clear();
         self.session.thermal.hist_last_ms = 0;
         self.session.thermal.pred = 0;
@@ -1479,12 +1479,13 @@ impl ControlEngine {
         );
         let mut svooc_failed_release = false;
         let mut svooc_failed_stay_active = false;
-        let mut svooc_armed_req = None;
+        let mut tr_armed_req: Option<(i64, i64, i64)> = None;
         if let Some(a) = self.active_mut() {
             let proto = a.proto;
             let pre_peak = a.peak_tracker.peak_ibus;
             let hit_competing = proto.is_tr_crosstalk(ct);
-            let still_hv_svooc = proto.timer_reset_strategy() == TimerResetStrategy::VoocDisableCycle
+            let strat = proto.timer_reset_strategy();
+            let still_hv_svooc = strat == TimerResetStrategy::VoocDisableCycle
                 && !renego_ok
                 && onl == 1
                 && ct == proto.chgtype()
@@ -1493,7 +1494,7 @@ impl ControlEngine {
             a.renegotiate_until_ms = if !renego_ok
                 && onl == 1
                 && !hit_competing
-                && proto.timer_reset_strategy() == TimerResetStrategy::MmiPulse
+                && strat == TimerResetStrategy::MmiPulse
             {
                 post_now_ms.saturating_add(8000)
             } else {
@@ -1507,19 +1508,24 @@ impl ControlEngine {
             a.pid.reset_after_timer_reset(&eff, vbat, post_now_ms);
             a.target = post_timer_reset_target(a.target, post_ibus, dis, ramp, eff_cap, a.ceiling);
 
-            if proto.timer_reset_strategy() == TimerResetStrategy::VoocDisableCycle {
-                if renego_ok {
-                    if pre_peak.0 >= timer_reset_floor(eff_cap).0 {
-                        let v = SvoocTrVerify::new(pre_peak, post_now_ms);
-                        svooc_armed_req = Some((pre_peak.0, v.req_ibus_ma()));
-                        self.session.svooc_tr_verify = Some(v);
-                    } else {
-                        self.session.svooc_tr_verify = None;
-                    }
-                } else if still_hv_svooc {
-                    svooc_failed_stay_active = true;
+            let arm_verify = renego_ok
+                || (strat == TimerResetStrategy::MmiPulse && a.renegotiate_until_ms > 0);
+            if proto.supports_timer_reset() && arm_verify {
+                if pre_peak.0 >= timer_reset_floor(eff_cap).0 {
+                    let v = TrVerify::new(pre_peak, post_now_ms);
+                    tr_armed_req = Some((proto.chgtype(), pre_peak.0, v.req_ibus_ma()));
+                    self.session.tr_verify = Some(v);
                 } else {
-                    svooc_failed_release = true;
+                    self.session.tr_verify = None;
+                }
+            } else {
+                self.session.tr_verify = None;
+                if strat == TimerResetStrategy::VoocDisableCycle {
+                    if still_hv_svooc {
+                        svooc_failed_stay_active = true;
+                    } else {
+                        svooc_failed_release = true;
+                    }
                 }
             }
         }
@@ -1533,25 +1539,28 @@ impl ControlEngine {
             ),
         );
         self.csv(&mut ev, "TIMER_DONE");
-        if let Some((peak, req)) = svooc_armed_req {
+        if let Some((proto_ct, peak, req)) = tr_armed_req {
             Self::log(
                 &mut ev,
-                format!("SVOOC_TR_VERIFY armed pre_peak={} req>={}mA (40s rec / 60s hold)", peak, req),
+                format!(
+                    "TR_VERIFY armed proto={} pre_peak={} req>={}mA (40s rec / 60s hold)",
+                    proto_ct, peak, req
+                ),
             );
         }
         if svooc_failed_stay_active {
             // Stage 2 timed out while still in high-voltage SVOOC: latch TR off without clearing `thermal.ith_cur`.
-            self.session.svooc_tr_latched = true;
-            self.session.svooc_tr_verify = None;
+            self.session.tr_latched = true;
+            self.session.tr_verify = None;
             Self::log(
                 &mut ev,
-                "SVOOC_TR_LATCH reason=exit_timeout_stay_active -> keep Active & thermal".to_string(),
+                "TR_LATCH proto=14 reason=exit_timeout_stay_active -> keep Active & thermal".to_string(),
             );
         } else if svooc_failed_release {
-            self.session.svooc_tr_latched = true;
+            self.session.tr_latched = true;
             Self::log(
                 &mut ev,
-                "SVOOC_TR_LATCH reason=renego_failed -> release to stock".to_string(),
+                "TR_LATCH proto=14 reason=renego_failed -> release to stock".to_string(),
             );
             self.enter_phase(ChargePhase::Idle, false);
         }
@@ -2085,10 +2094,11 @@ impl ControlEngine {
             expired_release
         };
         if grace_expired_release {
+            self.session.tr_latched = true;
             Self::log(
                 ev,
                 format!(
-                    "TIMER_RESET_GRACE_EXPIRED type={} vbus={} ibat={} -> release to stock",
+                    "TIMER_RESET_GRACE_EXPIRED type={} vbus={} ibat={} -> release to stock & latch TR",
                     self.batt.charge_type, self.batt.wired_vbus_mv, self.batt.ibat_ma
                 ),
             );
@@ -2107,7 +2117,7 @@ impl ControlEngine {
             self.session.ovp_cap_ma = None;
             self.session.ovp_backoff_mv = 0;
             self.session.conservative_cell = false;
-            self.session.svooc_tr_verify = None;
+            self.session.tr_verify = None;
             if self.is_engaged() {
                 if let Some(np) = FastProto::from_chgtype(next).filter(|&p| {
                     self.proto_eligible(p, obs.cvchg_loaded, obs.svooc_stat.as_ref())
@@ -2307,8 +2317,7 @@ impl ControlEngine {
             let vphy_gate_ok = a.proto != FastProto::Svooc
                 || obs.svooc_stat.is_some_and(|s| s.vphy_warm_act)
                 || self.batt.batt_temp < 430;
-            let tr_latched = a.proto.timer_reset_strategy() == TimerResetStrategy::VoocDisableCycle
-                && self.session.svooc_tr_latched;
+            let tr_latched = self.session.tr_latched;
             let mut tr = None;
             let tr_ok = self.cfg.timer_reset_enable == 1
                 && supports_tr
@@ -2554,7 +2563,7 @@ impl ControlEngine {
         self.note_win_voter(&mut ev, out.win_voter, out.target_current, out.should_write);
         self.csv(&mut ev, &format!("adj={} err={} int={}", out.adjust, error, integral));
 
-        self.step_svooc_tr_verify(now, &ctx, &mut ev);
+        self.step_tr_verify(now, &ctx, &mut ev);
 
         let mut sleep_ms = proto.cv_poll_ms(self.batt.vbat_mv, &self.eff);
         if trip_armed
@@ -2569,13 +2578,15 @@ impl ControlEngine {
         self.finish_tick(obs, ev, sleep_ms, out.force_write)
     }
 
-    /// Stage 4 post-`VOOC_DISABLE` verification: runs AFTER all protection cuts & `pid.step()`
-    /// so same-tick `CP_HEADROOM`/`HW_TRIP`/`EMERG`/`HARD_RED` and PID raise limiters cannot falsely latch.
-    fn step_svooc_tr_verify(&mut self, now: u64, ctx: &ActiveTickCtx, ev: &mut Vec<TickEvent>) {
-        if ctx.proto != FastProto::Svooc {
+    /// Unified post-`TIMER_RESET` verification (UFCS + AP-SVOOC): runs AFTER all protection cuts
+    /// & `pid.step()` so same-tick `CP_HEADROOM`/`HW_TRIP`/`EMERG`/`HARD_RED` and PID raise limiters
+    /// cannot falsely latch. Brief `!v_high`/`discharging` samples during the initial 8s CP startup
+    /// grace window are ignored instead of prematurely cancelling verification.
+    fn step_tr_verify(&mut self, now: u64, ctx: &ActiveTickCtx, ev: &mut Vec<TickEvent>) {
+        if !ctx.proto.supports_timer_reset() {
             return;
         }
-        let Some(mut v) = self.session.svooc_tr_verify.take() else {
+        let Some(mut v) = self.session.tr_verify.take() else {
             return;
         };
         let req = v.req_ibus_ma();
@@ -2607,8 +2618,8 @@ impl ControlEngine {
                 || ir_drop_hold
                 || vbus_hold_raise
                 || self.batt.vbat_mv >= self.eff.warn);
-        let own_limited = !ctx.v_high
-            || self.batt.discharging
+        let in_startup_grace = v.in_startup_grace(now);
+        let own_limited = (!in_startup_grace && (!ctx.v_high || self.batt.discharging))
             || ctx.cv_only
             || self.batt.vbat_mv >= self.eff.stop
             || ctx.eff_cap < req
@@ -2617,22 +2628,24 @@ impl ControlEngine {
             || ctx.kernel_safety.is_some_and(|k| k.0 < req)
             || ctx.tfg_protect.is_some_and(|t| t.0 < req)
             || raise_limited_below_req;
+        let proto_ct = ctx.proto.chgtype();
         match v.step(now, ctx.ibat_ibus, own_limited) {
-            SvoocTrVerifyOutcome::Pending => self.session.svooc_tr_verify = Some(v),
-            SvoocTrVerifyOutcome::Passed => {
+            TrVerifyOutcome::Pending => self.session.tr_verify = Some(v),
+            TrVerifyOutcome::Passed => {
                 Self::log(
                     ev,
                     format!(
-                        "SVOOC_TR_VERIFY ok ibus={} req>={}mA (60s sustained)",
-                        ctx.ibat_ibus.0, req
+                        "TR_VERIFY ok proto={} ibus={} req>={}mA (60s sustained)",
+                        proto_ct, ctx.ibat_ibus.0, req
                     ),
                 );
             }
-            SvoocTrVerifyOutcome::Cancelled => {
+            TrVerifyOutcome::Cancelled => {
                 Self::log(
                     ev,
                     format!(
-                        "SVOOC_TR_VERIFY cancelled (own_limit) ibus={} tgt={} ceil={} cap={} ratchet={} vbat={} warn={} stop={} fr={} ir={} vh={} cv={}",
+                        "TR_VERIFY cancelled (own_limit) proto={} ibus={} tgt={} ceil={} cap={} ratchet={} vbat={} warn={} stop={} fr={} ir={} vh={} cv={}",
+                        proto_ct,
                         ctx.ibat_ibus.0,
                         cur_tgt,
                         eff_thermal_ceil.0,
@@ -2648,16 +2661,16 @@ impl ControlEngine {
                     ),
                 );
             }
-            SvoocTrVerifyOutcome::LatchFailed(why) => {
-                self.session.svooc_tr_latched = true;
+            TrVerifyOutcome::LatchFailed(why) => {
+                self.session.tr_latched = true;
                 Self::log(
                     ev,
                     format!(
-                        "SVOOC_TR_LATCH reason={} ibus={} req>={}mA",
-                        why, ctx.ibat_ibus.0, req
+                        "TR_LATCH proto={} reason={} ibus={} req>={}mA",
+                        proto_ct, why, ctx.ibat_ibus.0, req
                     ),
                 );
-                self.csv(ev, "SVOOC_TR_LATCH");
+                self.csv(ev, "TR_LATCH");
             }
         }
     }
@@ -2927,19 +2940,17 @@ impl ControlEngine {
             );
             self.session.conservative_cell = true;
         }
-        // Cancel Stage 4 SVOOC TR verifier immediately on any own emergency/protection cut.
-        if self.active().is_some_and(|a| a.proto == FastProto::Svooc) {
-            if let Some(v) = self.session.svooc_tr_verify.take() {
-                Self::log(
-                    &mut ev,
-                    format!(
-                        "SVOOC_TR_VERIFY cancelled (cut={} tgt={} req>={}mA)",
-                        req.csv_tag,
-                        new_tgt.0,
-                        v.req_ibus_ma()
-                    ),
-                );
-            }
+        // Cancel post-TR verifier immediately on any own emergency/protection cut.
+        if let Some(v) = self.session.tr_verify.take() {
+            Self::log(
+                &mut ev,
+                format!(
+                    "TR_VERIFY cancelled (cut={} tgt={} req>={}mA)",
+                    req.csv_tag,
+                    new_tgt.0,
+                    v.req_ibus_ma()
+                ),
+            );
         }
         self.note_win_voter(&mut ev, dec.win_voter, new_tgt, true);
         let log_line = match req.kind {

@@ -1206,7 +1206,7 @@ impl Controller {
             == ProtoDisableMode::StockOnlySkip
         {
             log_line("TIMER_RESET SKIP VOOC_DISABLE missing (StockOnlySkip)");
-            self.engine.latch_svooc_tr_unavailable();
+            self.engine.latch_tr_unavailable();
             return;
         }
 

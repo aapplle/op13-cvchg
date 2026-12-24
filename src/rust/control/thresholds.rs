@@ -765,28 +765,31 @@ impl SustainedPeakTracker {
     }
 }
 
-/// Outcome of one post-`VOOC_DISABLE` SVOOC Timer Reset gain & relapse check.
+/// Outcome of one post-`TIMER_RESET` (UFCS / AP-SVOOC) gain & relapse verification.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SvoocTrVerifyOutcome {
+pub enum TrVerifyOutcome {
     Pending,
     /// Sustained `>= 90% * pre_peak_ibus` for `HOLD_OK_MS` (60s) -> reset confirmed effective.
     Passed,
     /// Controller's own limits (thermal/CV/cap/discharge/safety) intervened -> cancel without latching.
     Cancelled,
-    /// Failed to recover within 40s or relapsed within 60s -> latch SVOOC TR off for this session.
+    /// Failed to recover within 40s or relapsed within 60s -> latch session TR off.
     LatchFailed(&'static str),
 }
 
-/// Post-`VOOC_DISABLE` SVOOC Timer Reset gain & relapse verifier (Stage 4).
+/// Unified post-`TIMER_RESET` gain & relapse verifier shared by UFCS and AP-SVOOC.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct SvoocTrVerify {
+pub struct TrVerify {
     pub pre_peak_ibus: BusMa,
     pub started_ms: u64,
     pub recovered_at_ms: Option<u64>,
     pub relapse_hits: u8,
 }
 
-impl SvoocTrVerify {
+impl TrVerify {
+    /// Post-reset charge-pump / renegotiation startup grace window during which brief
+    /// `!v_high` or `discharging` samples (e.g. UFCS `mmi_chg=0->1` CP startup) do not cancel verification.
+    pub const STARTUP_GRACE_MS: u64 = 8_000;
     pub const RECOVERY_TIMEOUT_MS: u64 = 40_000;
     pub const HOLD_OK_MS: u64 = 60_000;
     pub const RELAPSE_DEBOUNCE_TICKS: u8 = 3;
@@ -804,9 +807,14 @@ impl SvoocTrVerify {
         self.pre_peak_ibus.0 * 90 / 100
     }
 
-    pub fn step(&mut self, now_ms: u64, cur_ibus: BusMa, own_limited: bool) -> SvoocTrVerifyOutcome {
+    pub const fn in_startup_grace(self, now_ms: u64) -> bool {
+        self.recovered_at_ms.is_none()
+            && now_ms.saturating_sub(self.started_ms) < Self::STARTUP_GRACE_MS
+    }
+
+    pub fn step(&mut self, now_ms: u64, cur_ibus: BusMa, own_limited: bool) -> TrVerifyOutcome {
         if own_limited {
-            return SvoocTrVerifyOutcome::Cancelled;
+            return TrVerifyOutcome::Cancelled;
         }
         let req = self.req_ibus_ma();
         match self.recovered_at_ms {
@@ -814,27 +822,27 @@ impl SvoocTrVerify {
                 if cur_ibus.0 >= req {
                     self.recovered_at_ms = Some(now_ms);
                     self.relapse_hits = 0;
-                    SvoocTrVerifyOutcome::Pending
+                    TrVerifyOutcome::Pending
                 } else if now_ms.saturating_sub(self.started_ms) >= Self::RECOVERY_TIMEOUT_MS {
-                    SvoocTrVerifyOutcome::LatchFailed("no_recovery_40s")
+                    TrVerifyOutcome::LatchFailed("no_recovery_40s")
                 } else {
-                    SvoocTrVerifyOutcome::Pending
+                    TrVerifyOutcome::Pending
                 }
             }
             Some(rec_ms) => {
                 if cur_ibus.0 >= req {
                     self.relapse_hits = 0;
                     if now_ms.saturating_sub(rec_ms) >= Self::HOLD_OK_MS {
-                        SvoocTrVerifyOutcome::Passed
+                        TrVerifyOutcome::Passed
                     } else {
-                        SvoocTrVerifyOutcome::Pending
+                        TrVerifyOutcome::Pending
                     }
                 } else {
                     self.relapse_hits = self.relapse_hits.saturating_add(1);
                     if self.relapse_hits >= Self::RELAPSE_DEBOUNCE_TICKS {
-                        SvoocTrVerifyOutcome::LatchFailed("relapse_under_60s")
+                        TrVerifyOutcome::LatchFailed("relapse_under_60s")
                     } else {
-                        SvoocTrVerifyOutcome::Pending
+                        TrVerifyOutcome::Pending
                     }
                 }
             }
