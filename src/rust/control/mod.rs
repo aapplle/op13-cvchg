@@ -29,7 +29,8 @@ use crate::sys::{
     cvchg_loaded, epoch_secs, epoch_secs_f64, find_cmd, format_hms, ht_hold_clear, ht_hold_exists,
     ht_hold_set, is_valid_cell_vbat_mv, mmi_restore, now_ms, parse_kernel_bool, pid_alive,
     plc_bypass_status, read_adapter_imax, read_battery_log, read_num_val, read_proc_argv,
-    read_trimmed, set_disable_node, shell_temp_inject_active, shell_temp_inject_clear,
+    read_trimmed, read_ufcs_base_max, set_disable_node, shell_temp_inject_active,
+    shell_temp_inject_clear,
     shell_temp_inject_set, sync_plc_force_buck, sync_protocol_disables, vset, write_atomic,
     BatteryLog, SysEnv,
 };
@@ -856,18 +857,20 @@ impl Controller {
         };
         let batt = self.fetch_valid_batt();
         let now = now_ms();
-        let (adp, cpa, aimax, ks) = batt.as_ref().map_or((0, 0, 0, Default::default()), |b| {
-            (
-                read_num_val(&self.env.adp_file),
-                read_num_val(&self.env.cpa_file),
-                if b.charge_type == 15 { read_adapter_imax(&self.env) } else { 0 },
-                if ActiveProto::from_chgtype(b.charge_type).is_some() {
-                    read_kernel_safety(&self.env, b.charge_type)
-                } else {
-                    Default::default()
-                },
-            )
-        });
+        let (adp, cpa, aimax, base_max, ks) =
+            batt.as_ref().map_or((0, 0, 0, 0, Default::default()), |b| {
+                (
+                    read_num_val(&self.env.adp_file),
+                    read_num_val(&self.env.cpa_file),
+                    if b.charge_type == 15 { read_adapter_imax(&self.env) } else { 0 },
+                    if b.charge_type == 15 { read_ufcs_base_max(&self.env) } else { 0 },
+                    if ActiveProto::from_chgtype(b.charge_type).is_some() {
+                        read_kernel_safety(&self.env, b.charge_type)
+                    } else {
+                        Default::default()
+                    },
+                )
+            });
         let (plc_on, plc_status) = plc_bypass_status(&self.env);
         let health = self.engine.needs_health_check(now).then(|| HealthSample {
             puc_stat: read_trimmed(&self.env.cvchg_param_dir.join("puc_stat")),
@@ -890,6 +893,7 @@ impl Controller {
             adapter_power: adp,
             cpa_power: cpa,
             adapter_imax: aimax,
+            ufcs_base_max: base_max,
             warm_stat: read_warm_stat(&self.env),
             svooc_stat: read_svooc_stat(&self.env),
             tfg_stat: read_tfg_stat(&self.env),

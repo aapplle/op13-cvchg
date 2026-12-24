@@ -1439,6 +1439,11 @@ pub fn read_adapter_imax(env: &SysEnv) -> i64 {
     read_votable_client_val(env, "UFCS_CURR", "ADAPTER_IMAX_VOTER")
 }
 
+/// Read pure UFCS PDO max current from `UFCS_CURR/status` (`BASE_MAX_VOTER`, `en=1 && v > 0`).
+pub fn read_ufcs_base_max(env: &SysEnv) -> i64 {
+    read_votable_client_val(env, "UFCS_CURR", "BASE_MAX_VOTER")
+}
+
 /// Read an enabled positive voter value (`en=1 v>0`) for a specific client under `<vot_dir>/<node>/status`.
 pub fn read_votable_client_val(env: &SysEnv, node: &str, target_client: &str) -> i64 {
     let path = env.vot_dir.join(node).join("status");

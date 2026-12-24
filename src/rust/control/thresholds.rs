@@ -499,7 +499,7 @@ fn is_kernel_safety_voter(client: &str) -> bool {
 }
 
 /// Parse OEM hardware/connector thermal safety voters from `<UFCS|PPS>_CURR/status`.
-/// - Skips `effective=` summary lines, `DEBUG_FORCE_CLIENT`, and `ADAPTER_IMAX_VOTER` (handled by `power.rs`).
+/// - Skips `effective=` summary lines, `DEBUG_FORCE_CLIENT`, `ADAPTER_IMAX_VOTER`, and `BASE_MAX_VOTER` (handled by `power.rs`).
 /// - Ignores non-safety voters (`COOL_DOWN`, `SKIN`, `STEP`, `STRATEGY`, etc.) and `en=0` votes.
 /// - Treats `en=1 && v == 0` as a hard stop (`limit = BusMa(0)`, `hard_stop = true`).
 /// - Fails open on malformed lines (counts `malformed_lines` without freezing charging).
@@ -518,7 +518,10 @@ pub fn parse_kernel_safety_votes(content: &str) -> KernelSafetyParseResult {
                 enabled,
                 val,
             } => {
-                if client == "DEBUG_FORCE_CLIENT" || client == "ADAPTER_IMAX_VOTER" {
+                if client == "DEBUG_FORCE_CLIENT"
+                    || client == "ADAPTER_IMAX_VOTER"
+                    || client == "BASE_MAX_VOTER"
+                {
                     continue;
                 }
                 if !is_kernel_safety_voter(client) {

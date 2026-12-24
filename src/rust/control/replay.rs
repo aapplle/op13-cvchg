@@ -15,6 +15,7 @@ use std::process::Command;
 use crate::control::engine::{ControlEngine, ControlOut, StartupObs, TickEvent, TickObs};
 use crate::control::sim::{policy_and_config_for_model, Rc2Params, Rc2State};
 use crate::control::thresholds::SvoocStat;
+use crate::device::lookup_profile;
 use crate::sys::BatteryLog;
 use crate::units::{CellMa, CellSeries, Temp01C};
 
@@ -565,6 +566,7 @@ fn replay_csv_records(
             adapter_power: power_mw,
             cpa_power: power_mw,
             adapter_imax: 0,
+            ufcs_base_max: 0,
             warm_stat: None,
             svooc_stat,
             tfg_stat: None,
@@ -882,6 +884,7 @@ fn replay_csv_counterfactual(
             adapter_power: power_mw,
             cpa_power: power_mw,
             adapter_imax: 0,
+            ufcs_base_max: 0,
             warm_stat: None,
             svooc_stat,
             tfg_stat: None,
@@ -1177,6 +1180,15 @@ fn replay_local_issue_corpus_when_present() {
         }
         let meta = scan_companion_logs(path);
         let model = meta.model.as_deref().unwrap_or("PJZ110");
+        if lookup_profile(model).is_none() {
+            let rel = path
+                .strip_prefix(&root)
+                .unwrap_or(path)
+                .display()
+                .to_string();
+            eprintln!("[REPLAY SKIP] {} (uncalibrated model={})", rel, model);
+            continue;
+        }
         let rep = replay_csv_records(&parsed, model, &meta, false);
         let cf = replay_csv_counterfactual(&parsed, model, &meta, false);
 

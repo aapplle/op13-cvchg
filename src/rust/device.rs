@@ -1359,6 +1359,8 @@ pub fn run_recon(env: &SysEnv) -> String {
         for line in st.lines() {
             if line.contains("ADAPTER_IMAX_VOTER") {
                 out.push_str(&format!("ufcs_adapter_imax_line={}\n", line.trim()));
+            } else if line.contains("BASE_MAX_VOTER") {
+                out.push_str(&format!("ufcs_base_max_line={}\n", line.trim()));
             }
         }
     }

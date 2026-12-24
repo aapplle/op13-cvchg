@@ -3,7 +3,8 @@
 // Architecture inspired by mingzun09/op13-cvchg (GPL-2.0-only).
 
 use crate::sys::{
-    read_adapter_imax, SysEnv, PPS_CAP_MAX_LIMIT, SVOOC_CAP_MAX_LIMIT, UFCS_CAP_MAX_LIMIT,
+    read_adapter_imax, read_ufcs_base_max, SysEnv, PPS_CAP_MAX_LIMIT, SVOOC_CAP_MAX_LIMIT,
+    UFCS_CAP_MAX_LIMIT,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -22,6 +23,7 @@ pub struct ProtoCapReq {
     pub pps_cap_max: i64,
     pub svooc_cap_max: i64,
     pub adapter_imax: i64,
+    pub ufcs_base_max: i64,
 }
 
 /// Strictly monotonic 11V-bus current lookup table from adapter power (mW).
@@ -121,7 +123,9 @@ pub const fn desired_svooc_init_cap_ma(
 
 /// Compute effective 11V-bus current cap for the active protocol (UFCS/PPS/SVOOC).
 /// Guardrail for UFCS(15): clamps by ADAPTER_IMAX_VOTER (<=100W: any positive vote;
-/// above 100W: votes >9100 mA to avoid stale 100W DT caps pinning native 120W/150W devices)
+/// above 100W: votes >9100 mA to avoid stale 100W DT caps pinning native 120W/150W devices),
+/// BASE_MAX_VOTER (pure PDO max current truth without DTBO truncation, protecting against
+/// adapters/power banks that over-report adapter_power/ADAPTER_IMAX),
 /// and hard-caps at UFCS_CAP_MAX_LIMIT (13700 mA).
 /// Guardrail for PPS(8): uses `pps_cap_max` (decoupled from device profile & low-UFCS `ufcs_cap_max`),
 /// hard-caps at `PPS_CAP_MAX_LIMIT` (6000 mA; falling back to `ufcs_cap_max.min(6000)` only when `pps_cap_max <= 0`).
@@ -149,6 +153,9 @@ pub fn cap_for_proto_req(req: ProtoCapReq) -> Option<ProtoCap> {
             }
         } else if req.adapter_imax > 9100 && cap > req.adapter_imax {
             cap = req.adapter_imax;
+        }
+        if req.ufcs_base_max > 0 && cap > req.ufcs_base_max {
+            cap = req.ufcs_base_max;
         }
         if cap > UFCS_CAP_MAX_LIMIT {
             cap = UFCS_CAP_MAX_LIMIT;
@@ -189,6 +196,7 @@ pub fn cap_for_proto_with_imax(
         pps_cap_max,
         svooc_cap_max: 0,
         adapter_imax,
+        ufcs_base_max: 0,
     })
 }
 
@@ -201,10 +209,10 @@ pub fn cap_for_proto(
     pps_cap_max: i64,
     svooc_cap_max: i64,
 ) -> Option<ProtoCap> {
-    let adapter_imax = if chgtype == 15 {
-        read_adapter_imax(env)
+    let (adapter_imax, ufcs_base_max) = if chgtype == 15 {
+        (read_adapter_imax(env), read_ufcs_base_max(env))
     } else {
-        0
+        (0, 0)
     };
     cap_for_proto_req(ProtoCapReq {
         chgtype,
@@ -214,5 +222,6 @@ pub fn cap_for_proto(
         pps_cap_max,
         svooc_cap_max,
         adapter_imax,
+        ufcs_base_max,
     })
 }

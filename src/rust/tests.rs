@@ -38,7 +38,8 @@ use crate::sys::{
     classify_module_argv, clear_all_forces, clear_control_forces, find_shell_back_tz,
     get_device_model, has_other_service_in_tree, is_valid_cell_vbat_mv, normalize_dir,
     parse_tz_offset_hhmm, plc_bypass_status, read_adapter_imax, read_battery_log,
-    set_disable_node, sync_protocol_disables, unix_to_civil_with_offset, BatteryLog, SysEnv,
+    read_ufcs_base_max, set_disable_node, sync_protocol_disables, unix_to_civil_with_offset,
+    BatteryLog, SysEnv,
     SysEnvOverrides, CONTROL_VOT_NODES, EXPECTED_KO_ABI, PROTO_DISABLE_NODES, VOT_NODES,
 };
 use crate::units::{BusMa, CellMa, CellMv, CellSeries, Temp01C};
@@ -3159,20 +3160,24 @@ PPS_CURR: BTB_TEMP_OVER_VOTER:\t\t\ten=1 v=0\n";
     assert_eq!(out_cable.target_current, 9100);
     assert_eq!(out_cable.win_voter, VoteSource::Cap);
 
-    // read_adapter_imax enforces en=1 check
+    // read_adapter_imax & read_ufcs_base_max enforce en=1 && v>0 check
     let (base, env) = make_temp_env("imax_en1");
     fs::write(
         env.vot_dir.join("UFCS_CURR/status"),
-        "UFCS_CURR: ADAPTER_IMAX_VOTER:\t\t\ten=0 v=9100\n",
+        "UFCS_CURR: ADAPTER_IMAX_VOTER:\t\t\ten=0 v=9100\n\
+         UFCS_CURR: BASE_MAX_VOTER:\t\t\ten=0 v=4100\n",
     )
     .unwrap();
     assert_eq!(read_adapter_imax(&env), 0);
+    assert_eq!(read_ufcs_base_max(&env), 0);
     fs::write(
         env.vot_dir.join("UFCS_CURR/status"),
-        "UFCS_CURR: ADAPTER_IMAX_VOTER:\t\t\ten=1 v=9100\n",
+        "UFCS_CURR: ADAPTER_IMAX_VOTER:\t\t\ten=1 v=9100\n\
+         UFCS_CURR: BASE_MAX_VOTER:\t\t\ten=1 v=4100\n",
     )
     .unwrap();
     assert_eq!(read_adapter_imax(&env), 9100);
+    assert_eq!(read_ufcs_base_max(&env), 4100);
     let _ = fs::remove_dir_all(&base);
 }
 
@@ -5245,6 +5250,7 @@ fn test_svooc_ap_unit_gates_quantization_cap_and_cleanup() {
         pps_cap_max: 5000,
         svooc_cap_max: 7300,
         adapter_imax: 0,
+        ufcs_base_max: 0,
     })
     .unwrap();
     assert_eq!(pc.cap_ma, 7300);
@@ -5256,6 +5262,7 @@ fn test_svooc_ap_unit_gates_quantization_cap_and_cleanup() {
         pps_cap_max: 5000,
         svooc_cap_max: 12700,
         adapter_imax: 0,
+        ufcs_base_max: 0,
     })
     .unwrap();
     assert_eq!(pc_hi.cap_ma, 12700);
@@ -6199,6 +6206,7 @@ fn test_ufcs_adapter_imax_and_oem_ocp_voters_respected() {
         pps_cap_max: 5000,
         svooc_cap_max: 9100,
         adapter_imax: 9100,
+        ufcs_base_max: 9100,
     })
     .unwrap();
     assert_eq!(op13_100w.cap_ma, 9100);
@@ -6212,13 +6220,76 @@ fn test_ufcs_adapter_imax_and_oem_ocp_voters_respected() {
         pps_cap_max: 5000,
         svooc_cap_max: 10_900,
         adapter_imax: 10_900,
+        ufcs_base_max: 10_950,
     })
     .unwrap();
     assert_eq!(op15_120w.cap_ma, 10_900);
 
-    // 2. OEM OCP safety voters (IBUS_OVER_VOTER, IBAT_OVER_VOTER, SVOOC_CURR_OCP_VOTER) are recognized
+    // 1b. Power bank over-reporting 100W / ADAPTER_IMAX=10950 while UFCS PDO BASE_MAX_VOTER=4100:
+    // UFCS must clamp to BASE_MAX_VOTER (4100mA); PPS/SVOOC paths must remain untouched.
+    let pb_ufcs = cap_for_proto_req(ProtoCapReq {
+        chgtype: 15,
+        adp_mw: 100_000,
+        cpa_mw: 100_000,
+        ufcs_cap_max: 9100,
+        pps_cap_max: 5000,
+        svooc_cap_max: 9100,
+        adapter_imax: 10_950,
+        ufcs_base_max: 4100,
+    })
+    .unwrap();
+    assert_eq!(pb_ufcs.cap_ma, 4100);
+    // Above 100W (>100_000 mW) still respects BASE_MAX_VOTER (pure PDO truth, no DTBO truncation)
+    let pb_ufcs_hi = cap_for_proto_req(ProtoCapReq {
+        chgtype: 15,
+        adp_mw: 150_000,
+        cpa_mw: 150_000,
+        ufcs_cap_max: 13_700,
+        pps_cap_max: 5000,
+        svooc_cap_max: 9100,
+        adapter_imax: 9100,
+        ufcs_base_max: 10_950,
+    })
+    .unwrap();
+    assert_eq!(pb_ufcs_hi.cap_ma, 10_950);
+    // PPS & SVOOC ignore ufcs_base_max
+    let pps_untouched = cap_for_proto_req(ProtoCapReq {
+        chgtype: 8,
+        adp_mw: 55_000,
+        cpa_mw: 55_000,
+        ufcs_cap_max: 9100,
+        pps_cap_max: 5000,
+        svooc_cap_max: 9100,
+        adapter_imax: 4100,
+        ufcs_base_max: 4100,
+    })
+    .unwrap();
+    assert_eq!(pps_untouched.cap_ma, 5000);
+    let svooc_untouched = cap_for_proto_req(ProtoCapReq {
+        chgtype: 14,
+        adp_mw: 100_000,
+        cpa_mw: 100_000,
+        ufcs_cap_max: 9100,
+        pps_cap_max: 5000,
+        svooc_cap_max: 9100,
+        adapter_imax: 4100,
+        ufcs_base_max: 4100,
+    })
+    .unwrap();
+    assert_eq!(svooc_untouched.cap_ma, 9100);
+
+    // 2. OEM OCP safety voters (IBUS_OVER_VOTER, IBAT_OVER_VOTER, SVOOC_CURR_OCP_VOTER) are recognized,
+    // while BASE_MAX_VOTER & ADAPTER_IMAX_VOTER are handled by power.rs and skipped here.
+    let u_base_only = parse_kernel_safety_votes(
+        "UFCS_CURR: ADAPTER_IMAX_VOTER:\t\ten=1 v=10950\n\
+         UFCS_CURR: BASE_MAX_VOTER:\t\ten=1 v=4100\n",
+    );
+    assert!(u_base_only.vote.is_none());
+    assert_eq!(u_base_only.malformed_lines, 0);
+
     let u_ocp = parse_kernel_safety_votes(
         "UFCS_CURR: ADAPTER_IMAX_VOTER:\t\ten=1 v=9100\n\
+         UFCS_CURR: BASE_MAX_VOTER:\t\ten=1 v=4100\n\
          UFCS_CURR: IBUS_OVER_VOTER:\t\ten=1 v=2000\n",
     );
     assert_eq!(u_ocp.vote.as_ref().map(|v| v.voter.as_str()), Some("IBUS_OVER_VOTER"));
@@ -6234,6 +6305,28 @@ fn test_ufcs_adapter_imax_and_oem_ocp_voters_respected() {
         Some("SVOOC_CURR_OCP_VOTER")
     );
     assert_eq!(v_ocp.vote.as_ref().map(|v| v.limit), Some(BusMa(3000)));
+
+    // 3. recon.txt exports both ufcs_adapter_imax_line and ufcs_base_max_line side-by-side
+    let (base, env) = make_temp_env("recon_ufcs_base_max");
+    fs::write(
+        env.vot_dir.join("UFCS_CURR/status"),
+        "UFCS_CURR: ADAPTER_IMAX_VOTER:\t\t\ten=1 v=10950\n\
+         UFCS_CURR: BASE_MAX_VOTER:\t\t\ten=1 v=4100\n\
+         UFCS_CURR: effective=BASE_MAX_VOTER type=Min v=4100\n",
+    )
+    .unwrap();
+    let recon = crate::device::run_recon(&env);
+    assert!(
+        recon.contains("ufcs_adapter_imax_line=UFCS_CURR: ADAPTER_IMAX_VOTER:\t\t\ten=1 v=10950\n"),
+        "recon missing ufcs_adapter_imax_line: {}",
+        recon
+    );
+    assert!(
+        recon.contains("ufcs_base_max_line=UFCS_CURR: BASE_MAX_VOTER:\t\t\ten=1 v=4100\n"),
+        "recon missing ufcs_base_max_line: {}",
+        recon
+    );
+    let _ = fs::remove_dir_all(&base);
 }
 
 #[test]
