@@ -124,6 +124,15 @@ impl FastProto {
         !matches!(self.timer_reset_strategy(), TimerResetStrategy::None)
     }
 
+    /// Unique per-protocol bitmask for `SessionMemory::tr_latched_mask`.
+    pub const fn tr_latch_bit(self) -> u8 {
+        match self {
+            Self::Pps => 1 << 0,
+            Self::Ufcs => 1 << 1,
+            Self::Svooc => 1 << 2,
+        }
+    }
+
     /// Competing fast-charge protocols to isolate during Timer Reset and detect as CPA crosstalk.
     /// Single source of truth for both isolation (`*_DISABLE=1`) and poll/grace crosstalk checks.
     pub const fn tr_isolate_protos(self) -> &'static [Self] {

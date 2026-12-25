@@ -11,7 +11,8 @@ use crate::config::Config;
 use crate::control::proto::FastProto;
 use crate::device::DevicePolicy;
 use crate::sys::{
-    parse_i64_strict, parse_votable_status_line, read_full, read_trimmed, SysEnv, VotableStatusLine,
+    parse_i64_strict, parse_ufcs_cap_voters, parse_votable_status_line, read_full, read_trimmed,
+    BatteryLog, SysEnv, VotableStatusLine,
 };
 use crate::units::{BusMa, CellMa, CellMv, CellSeries, Temp01C};
 
@@ -554,23 +555,57 @@ pub fn parse_kernel_safety_votes(content: &str) -> KernelSafetyParseResult {
     res
 }
 
-pub fn read_kernel_safety(env: &SysEnv, chgtype: i64) -> KernelSafetyParseResult {
+/// Atomic single-read snapshot of `<UFCS|PPS|VOOC>_CURR/status` voters for one tick.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ProtoStatusVotes {
+    pub adapter_imax: i64,
+    pub ufcs_base_max: i64,
+    pub kernel_safety: KernelSafetyParseResult,
+}
+
+/// Read `<UFCS|PPS|VOOC>_CURR/status` once per tick and parse OEM safety voters
+/// (plus UFCS `ADAPTER_IMAX_VOTER` & `BASE_MAX_VOTER`) from the same snapshot.
+pub fn read_proto_status_votes(env: &SysEnv, chgtype: i64) -> ProtoStatusVotes {
     let Some(proto) = FastProto::from_chgtype(chgtype) else {
-        return KernelSafetyParseResult {
-            vote: None,
-            malformed_lines: 0,
-            node_missing: true,
+        return ProtoStatusVotes {
+            adapter_imax: 0,
+            ufcs_base_max: 0,
+            kernel_safety: KernelSafetyParseResult {
+                vote: None,
+                malformed_lines: 0,
+                node_missing: true,
+            },
         };
     };
     let path = env.vot_dir.join(proto.votable_node()).join("status");
     match read_full(&path) {
-        Some(content) => parse_kernel_safety_votes(&content),
-        None => KernelSafetyParseResult {
-            vote: None,
-            malformed_lines: 0,
-            node_missing: true,
+        Some(content) => {
+            let (adapter_imax, ufcs_base_max) = if proto == FastProto::Ufcs {
+                parse_ufcs_cap_voters(&content)
+            } else {
+                (0, 0)
+            };
+            ProtoStatusVotes {
+                adapter_imax,
+                ufcs_base_max,
+                kernel_safety: parse_kernel_safety_votes(&content),
+            }
+        }
+        None => ProtoStatusVotes {
+            adapter_imax: 0,
+            ufcs_base_max: 0,
+            kernel_safety: KernelSafetyParseResult {
+                vote: None,
+                malformed_lines: 0,
+                node_missing: true,
+            },
         },
     }
+}
+
+#[cfg(test)]
+pub fn read_kernel_safety(env: &SysEnv, chgtype: i64) -> KernelSafetyParseResult {
+    read_proto_status_votes(env, chgtype).kernel_safety
 }
 
 /// Deduplicates active `KERNEL_SAFETY_ACTIVE` and one-shot parse-malformed warning logs.
@@ -713,6 +748,65 @@ pub fn timer_reset_poll_should_break(
         Some(false) => *offline_hits >= 2,
         Some(true) => false,
         None => *offline_hits >= 3,
+    }
+}
+
+/// Minimum sustained low-VBUS (`< 6000 mV`) duration when `charge_type` stays `14`
+/// without `vooc_online_keep: 1 -> 0` confirmation (covers 3.0s `oplus_vooc_check_charger_out_work` + 500ms margin).
+pub const SVOOC_EXIT_LOW_VBUS_FALLBACK_MS: u64 = 3_500;
+
+/// Pure stateful tracker for Stage 2 of AP-SVOOC `VOOC_DISABLE` soft exit.
+/// - Classic path: `wired_online == 1 && charge_type != 14 && vbus < 6000 mV`.
+/// - `vooc_online_keep` soft-exit path (`oplus_vooc_check_charger_out_work`): `charge_type == 14`,
+///   `vbus < 6000 mV`, `vooc_started == Some(false)`, `vooc_charging == Some(false)`, and
+///   `vooc_online_keep` observed `true -> false`.
+/// - Fallback path (missing `vooc_*` columns or variants that never toggle `vooc_online_keep`):
+///   `vbus < 6000 mV` with `vooc_started != Some(true)` and `vooc_charging != Some(true)`
+///   sustained for `>= fallback_ms` (timer starts only after VOOC is inactive).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SvoocSoftExitTracker {
+    saw_online_keep_true: bool,
+    low_vbus_since_ms: Option<u64>,
+    fallback_ms: u64,
+}
+
+impl SvoocSoftExitTracker {
+    pub const fn new(initial_online_keep: Option<bool>, fallback_ms: u64) -> Self {
+        Self {
+            saw_online_keep_true: matches!(initial_online_keep, Some(true)),
+            low_vbus_since_ms: None,
+            fallback_ms,
+        }
+    }
+
+    pub fn step(&mut self, b: &BatteryLog, now_ms: u64) -> bool {
+        if b.vooc_online_keep == Some(true) {
+            self.saw_online_keep_true = true;
+        }
+        if b.wired_online != 1 || b.wired_vbus_mv >= 6000 {
+            self.low_vbus_since_ms = None;
+            return false;
+        }
+        if b.charge_type != FastProto::Svooc.chgtype() {
+            return true;
+        }
+        if self.saw_online_keep_true
+            && matches!(
+                (b.vooc_started, b.vooc_charging, b.vooc_online_keep),
+                (Some(false), Some(false), Some(false))
+            )
+        {
+            return true;
+        }
+        let vooc_inactive =
+            !matches!(b.vooc_started, Some(true)) && !matches!(b.vooc_charging, Some(true));
+        if vooc_inactive {
+            let since = *self.low_vbus_since_ms.get_or_insert(now_ms);
+            now_ms.saturating_sub(since) >= self.fallback_ms
+        } else {
+            self.low_vbus_since_ms = None;
+            false
+        }
     }
 }
 

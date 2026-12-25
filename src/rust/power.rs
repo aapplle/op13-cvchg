@@ -3,8 +3,7 @@
 // Architecture inspired by mingzun09/op13-cvchg (GPL-2.0-only).
 
 use crate::sys::{
-    read_adapter_imax, read_ufcs_base_max, SysEnv, PPS_CAP_MAX_LIMIT, SVOOC_CAP_MAX_LIMIT,
-    UFCS_CAP_MAX_LIMIT,
+    read_ufcs_cap_voters, SysEnv, PPS_CAP_MAX_LIMIT, SVOOC_CAP_MAX_LIMIT, UFCS_CAP_MAX_LIMIT,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -210,7 +209,7 @@ pub fn cap_for_proto(
     svooc_cap_max: i64,
 ) -> Option<ProtoCap> {
     let (adapter_imax, ufcs_base_max) = if chgtype == 15 {
-        (read_adapter_imax(env), read_ufcs_base_max(env))
+        read_ufcs_cap_voters(env)
     } else {
         (0, 0)
     };

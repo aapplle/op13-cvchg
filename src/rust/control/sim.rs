@@ -341,6 +341,7 @@ struct SimScenario {
     model: &'static str,
     proto: i64,
     power_mw: i64,
+    ufcs_base_max: i64,
     start_soc: f64,
     start_temp_01c: f64,
     ambient_temp_01c: f64,
@@ -375,6 +376,7 @@ impl SimScenario {
             model: "PJZ110",
             proto,
             power_mw,
+            ufcs_base_max: 0,
             start_soc: 45.0,
             start_temp_01c: 320.0,
             ambient_temp_01c: 260.0,
@@ -1036,7 +1038,7 @@ fn run_closed_loop_sim(sc: &SimScenario) -> SimReport {
             adapter_power: adp_mw,
             cpa_power: cpa_mw,
             adapter_imax: 0,
-            ufcs_base_max: 0,
+            ufcs_base_max: sc.ufcs_base_max,
             warm_stat: sc.warm_stat,
             svooc_stat: sc.svooc_stat,
             tfg_stat,
@@ -1137,57 +1139,67 @@ fn run_closed_loop_sim(sc: &SimScenario) -> SimReport {
             }
         }
 
-        let mut triggered_tr = false;
-        for ev in &out.events {
-            match ev {
-                TickEvent::Csv(row) => match row.note.as_str() {
-                    "FAILSAFE" => rep.failsafe_events += 1,
-                    "FAILSAFE_BREAKER" => rep.failsafe_breaker = true,
-                    "HARD_RED" => rep.hard_red_events += 1,
-                    "EMERG" => rep.emerg_events += 1,
-                    "CP_HEADROOM" => rep.cp_headroom_events += 1,
-                    "HW_TRIP" => rep.hw_trip_events += 1,
-                    "BUS_DROP" => rep.bus_drop_events += 1,
-                    "REENGAGE" => rep.reengage_count += 1,
-                    "HIGH_TEMP_RELEASE" => rep.high_temp_releases += 1,
-                    "LOW_TEMP_HOLD" | "LOW_TEMP_RELEASE" => rep.low_temp_holds += 1,
-                    "LOW_TEMP_RESUME" => rep.low_temp_resumes += 1,
-                    "PLC_BYPASS" => rep.plc_holds += 1,
-                    "PLC_RESUME" => rep.plc_resumes += 1,
-                    "SOFT_CAP_LOCK" => rep.soft_cap_locked = true,
-                    "HIGH_R_MODE" => rep.high_r_latched = true,
-                    "TFG_PROTECT" => rep.tfg_protect_events += 1,
-                    _ => {}
-                },
-                TickEvent::Log(msg) => {
-                    if msg.starts_with("ENGAGE ") {
-                        rep.engage_count += 1;
-                        if engage_start_s.is_none() {
-                            engage_start_s = Some(sim_s);
+        fn record_sim_events(
+            events: &[TickEvent],
+            rep: &mut SimReport,
+            engage_start_s: &mut Option<f64>,
+            sim_s: f64,
+        ) -> bool {
+            let mut triggered_tr = false;
+            for ev in events {
+                match ev {
+                    TickEvent::Csv(row) => match row.note.as_str() {
+                        "FAILSAFE" => rep.failsafe_events += 1,
+                        "FAILSAFE_BREAKER" => rep.failsafe_breaker = true,
+                        "HARD_RED" => rep.hard_red_events += 1,
+                        "EMERG" => rep.emerg_events += 1,
+                        "CP_HEADROOM" => rep.cp_headroom_events += 1,
+                        "HW_TRIP" => rep.hw_trip_events += 1,
+                        "BUS_DROP" => rep.bus_drop_events += 1,
+                        "REENGAGE" => rep.reengage_count += 1,
+                        "HIGH_TEMP_RELEASE" => rep.high_temp_releases += 1,
+                        "LOW_TEMP_HOLD" | "LOW_TEMP_RELEASE" => rep.low_temp_holds += 1,
+                        "LOW_TEMP_RESUME" => rep.low_temp_resumes += 1,
+                        "PLC_BYPASS" => rep.plc_holds += 1,
+                        "PLC_RESUME" => rep.plc_resumes += 1,
+                        "SOFT_CAP_LOCK" => rep.soft_cap_locked = true,
+                        "HIGH_R_MODE" => rep.high_r_latched = true,
+                        "TFG_PROTECT" => rep.tfg_protect_events += 1,
+                        _ => {}
+                    },
+                    TickEvent::Log(msg) => {
+                        if msg.starts_with("ENGAGE ") {
+                            rep.engage_count += 1;
+                            if engage_start_s.is_none() {
+                                *engage_start_s = Some(sim_s);
+                            }
+                        } else if msg.starts_with("FAILSAFE latch ") {
+                            rep.failsafe_latches += 1;
+                        } else if msg.starts_with("HIGH_TEMP_RESUME ") {
+                            rep.high_temp_resumes += 1;
+                        } else if msg.starts_with("PROTO_SWITCH ") {
+                            rep.proto_switches += 1;
+                        } else if msg.starts_with("TERMINATE") {
+                            rep.terminated = true;
+                        } else if msg.contains("cap invalid -> release") {
+                            rep.saw_cap_invalid_release = true;
+                        } else if msg.starts_with("TR_VERIFY ok ") {
+                            rep.tr_verify_ok_events += 1;
+                        } else if msg.starts_with("TR_LATCH ") {
+                            rep.tr_latch_events += 1;
                         }
-                    } else if msg.starts_with("FAILSAFE latch ") {
-                        rep.failsafe_latches += 1;
-                    } else if msg.starts_with("HIGH_TEMP_RESUME ") {
-                        rep.high_temp_resumes += 1;
-                    } else if msg.starts_with("PROTO_SWITCH ") {
-                        rep.proto_switches += 1;
-                    } else if msg.starts_with("TERMINATE") {
-                        rep.terminated = true;
-                    } else if msg.contains("cap invalid -> release") {
-                        rep.saw_cap_invalid_release = true;
-                    } else if msg.starts_with("TR_VERIFY ok ") {
-                        rep.tr_verify_ok_events += 1;
-                    } else if msg.starts_with("TR_LATCH ") {
-                        rep.tr_latch_events += 1;
                     }
+                    TickEvent::TimerReset(_) => {
+                        triggered_tr = true;
+                        rep.timer_reset_events += 1;
+                    }
+                    TickEvent::RearmGauge(_) => {}
                 }
-                TickEvent::TimerReset(_) => {
-                    triggered_tr = true;
-                    rep.timer_reset_events += 1;
-                }
-                TickEvent::RearmGauge(_) => {}
             }
+            triggered_tr
         }
+
+        let triggered_tr = record_sim_events(&out.events, &mut rep, &mut engage_start_s, sim_s);
 
         if let Some(a) = engine.active() {
             if a.last_win_voter == Some(VoteSource::KernelSafety) {
@@ -1222,7 +1234,7 @@ fn run_closed_loop_sim(sc: &SimScenario) -> SimReport {
             now_ms += tr_dur_ms;
             let (post_batt, _, _, _, _, _, _) =
                 plant.step_physics(tr_dur_ms, now_ms, (now_ms - 10_000) as f64 / 1000.0, sc);
-            let _ = engine.finish_timer_reset(
+            let done_ev = engine.finish_timer_reset(
                 Some(post_batt),
                 now_ms,
                 true,
@@ -1230,6 +1242,7 @@ fn run_closed_loop_sim(sc: &SimScenario) -> SimReport {
                 (tr_dur_ms / 1000) as u32,
                 sc.cvchg_loaded,
             );
+            let _ = record_sim_events(&done_ev, &mut rep, &mut engage_start_s, sim_s);
             prev_dt_ms = 500;
             zero_sleep_streak = 0;
             continue;
@@ -2401,4 +2414,29 @@ fn sim_29_pms110_ufcs_thermal_saturation_tr_verify_latch() {
     assert_eq!(rep.tr_verify_ok_events, 0);
     assert_eq!(rep.failsafe_events, 0);
     assert_eq!(rep.bus_drop_events, 0);
+}
+
+#[test]
+fn sim_30_pjz110_ufcs_powerbank_base_max_clamp() {
+    // OnePlus 13 + power bank over-reporting 100W adapter_power while UFCS PDO BASE_MAX_VOTER=4100:
+    // Closed-loop controller must clamp bus current to <=4100mA without triggering OCP drop or TR.
+    let mut sc = SimScenario::base_op13(15, 100_000);
+    sc.ufcs_base_max = 4100;
+    sc.start_soc = 35.0;
+    sc.start_temp_01c = 200.0;
+    sc.ambient_temp_01c = 200.0;
+    sc.duration_s = 300.0;
+
+    let rep = run_closed_loop_sim(&sc);
+    assert_eq!(rep.engage_count, 1, "UFCS power bank must stay cleanly engaged, rep={:?}", rep);
+    assert!(
+        rep.peak_bus_ma <= 4150,
+        "peak bus current {}mA exceeded BASE_MAX_VOTER=4100mA clamp, rep={:?}",
+        rep.peak_bus_ma,
+        rep
+    );
+    assert_eq!(rep.timer_reset_events, 0, "4100mA BASE_MAX clamp must not trigger spurious TR");
+    assert_eq!(rep.failsafe_events, 0);
+    assert_eq!(rep.bus_drop_events, 0);
+    assert!(rep.end_soc > rep.start_soc);
 }

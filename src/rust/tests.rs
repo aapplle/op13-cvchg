@@ -37,9 +37,8 @@ use crate::service::{
 use crate::sys::{
     classify_module_argv, clear_all_forces, clear_control_forces, find_shell_back_tz,
     get_device_model, has_other_service_in_tree, is_valid_cell_vbat_mv, normalize_dir,
-    parse_tz_offset_hhmm, plc_bypass_status, read_adapter_imax, read_battery_log,
-    read_ufcs_base_max, set_disable_node, sync_protocol_disables, unix_to_civil_with_offset,
-    BatteryLog, SysEnv,
+    parse_tz_offset_hhmm, plc_bypass_status, read_battery_log, read_ufcs_cap_voters,
+    set_disable_node, sync_protocol_disables, unix_to_civil_with_offset, BatteryLog, SysEnv,
     SysEnvOverrides, CONTROL_VOT_NODES, EXPECTED_KO_ABI, PROTO_DISABLE_NODES, VOT_NODES,
 };
 use crate::units::{BusMa, CellMa, CellMv, CellSeries, Temp01C};
@@ -3160,7 +3159,7 @@ PPS_CURR: BTB_TEMP_OVER_VOTER:\t\t\ten=1 v=0\n";
     assert_eq!(out_cable.target_current, 9100);
     assert_eq!(out_cable.win_voter, VoteSource::Cap);
 
-    // read_adapter_imax & read_ufcs_base_max enforce en=1 && v>0 check
+    // read_ufcs_cap_voters & read_proto_status_votes enforce en=1 && v>0 check in one snapshot read
     let (base, env) = make_temp_env("imax_en1");
     fs::write(
         env.vot_dir.join("UFCS_CURR/status"),
@@ -3168,16 +3167,24 @@ PPS_CURR: BTB_TEMP_OVER_VOTER:\t\t\ten=1 v=0\n";
          UFCS_CURR: BASE_MAX_VOTER:\t\t\ten=0 v=4100\n",
     )
     .unwrap();
-    assert_eq!(read_adapter_imax(&env), 0);
-    assert_eq!(read_ufcs_base_max(&env), 0);
+    assert_eq!(read_ufcs_cap_voters(&env), (0, 0));
+    let v0 = crate::control::read_proto_status_votes(&env, 15);
+    assert_eq!((v0.adapter_imax, v0.ufcs_base_max), (0, 0));
+    assert!(v0.kernel_safety.vote.is_none());
     fs::write(
         env.vot_dir.join("UFCS_CURR/status"),
         "UFCS_CURR: ADAPTER_IMAX_VOTER:\t\t\ten=1 v=9100\n\
-         UFCS_CURR: BASE_MAX_VOTER:\t\t\ten=1 v=4100\n",
+         UFCS_CURR: BASE_MAX_VOTER:\t\t\ten=1 v=4100\n\
+         UFCS_CURR: CABLE_MAX_VOTER:\t\t\ten=1 v=10000\n",
     )
     .unwrap();
-    assert_eq!(read_adapter_imax(&env), 9100);
-    assert_eq!(read_ufcs_base_max(&env), 4100);
+    assert_eq!(read_ufcs_cap_voters(&env), (9100, 4100));
+    let v1 = crate::control::read_proto_status_votes(&env, 15);
+    assert_eq!((v1.adapter_imax, v1.ufcs_base_max), (9100, 4100));
+    assert_eq!(
+        v1.kernel_safety.vote.as_ref().map(|v| (v.voter.as_str(), v.limit)),
+        Some(("CABLE_MAX_VOTER", BusMa(10_000)))
+    );
     let _ = fs::remove_dir_all(&base);
 }
 
@@ -7049,54 +7056,35 @@ fn test_shell_inject_state_matrix_and_failsafe_high_soc_30s_handover() {
     // 1b. SHELL_INJECT rearm log deduplication (MTK horae 12s overwrite throttling)
     {
         use crate::control::{
-            eval_shell_inject_log, ShellInjectLogAction, SHELL_INJECT_REARM_LOG_INTERVAL_MS,
+            ShellInjectLogAction, ShellInjectTracker, SHELL_INJECT_REARM_LOG_INTERVAL_MS,
         };
-        let mut rearms = 0u64;
-        let mut last_log_ms = 0u64;
-        assert_eq!(
-            eval_shell_inject_log(None, 360, 1_000, &mut rearms, &mut last_log_ms),
-            ShellInjectLogAction::On
-        );
-        assert_eq!(rearms, 0);
+        let mut tracker = ShellInjectTracker::default();
+        assert_eq!(tracker.record_write(360, 1_000), ShellInjectLogAction::On);
+        assert_eq!(tracker.rearm_count, 0);
         // 1st external overwrite -> log immediately as Rearm(1)
-        assert_eq!(
-            eval_shell_inject_log(Some(360), 360, 13_000, &mut rearms, &mut last_log_ms),
-            ShellInjectLogAction::Rearm(1)
-        );
+        assert_eq!(tracker.record_write(360, 13_000), ShellInjectLogAction::Rearm(1));
         // Subsequent 12s overwrites within 5-minute throttle window -> Silent while counting
+        assert_eq!(tracker.record_write(360, 25_000), ShellInjectLogAction::Silent);
         assert_eq!(
-            eval_shell_inject_log(Some(360), 360, 25_000, &mut rearms, &mut last_log_ms),
+            tracker.record_write(360, 13_000 + SHELL_INJECT_REARM_LOG_INTERVAL_MS - 1),
             ShellInjectLogAction::Silent
         );
-        assert_eq!(
-            eval_shell_inject_log(
-                Some(360),
-                360,
-                13_000 + SHELL_INJECT_REARM_LOG_INTERVAL_MS - 1,
-                &mut rearms,
-                &mut last_log_ms
-            ),
-            ShellInjectLogAction::Silent
-        );
-        assert_eq!(rearms, 3);
+        assert_eq!(tracker.rearm_count, 3);
         // Once throttle window elapses -> emit periodic summary Rearm(4)
         assert_eq!(
-            eval_shell_inject_log(
-                Some(360),
-                360,
-                13_000 + SHELL_INJECT_REARM_LOG_INTERVAL_MS,
-                &mut rearms,
-                &mut last_log_ms
-            ),
+            tracker.record_write(360, 13_000 + SHELL_INJECT_REARM_LOG_INTERVAL_MS),
             ShellInjectLogAction::Rearm(4)
         );
-        // Target value change -> emit On and reset rearm counter
-        assert_eq!(
-            eval_shell_inject_log(Some(360), 380, 400_000, &mut rearms, &mut last_log_ms),
-            ShellInjectLogAction::On
-        );
-        assert_eq!(rearms, 0);
-        assert_eq!(last_log_ms, 0);
+        // Unplug / clear_hooks() returns accumulated count and resets cleanly
+        assert_eq!(tracker.clear(), 4);
+        assert!(!tracker.is_active());
+        assert_eq!(tracker.rearm_count, 0);
+        // Re-activate and change target value -> emit On and reset rearm counter
+        assert_eq!(tracker.record_write(360, 350_000), ShellInjectLogAction::On);
+        assert_eq!(tracker.record_write(360, 362_000), ShellInjectLogAction::Rearm(1));
+        assert_eq!(tracker.record_write(380, 400_000), ShellInjectLogAction::On);
+        assert_eq!(tracker.rearm_count, 0);
+        assert_eq!(tracker.last_rearm_log_ms, 0);
     }
 
     // 2. High-SOC 30s resting FAILSAFE_HOLD handover (prevents late-CV deadlock when OCV > warn-60mV)
@@ -7146,11 +7134,10 @@ fn test_shell_inject_state_matrix_and_failsafe_high_soc_30s_handover() {
 #[test]
 fn test_timer_reset_strategy_isolation_fault_guards_and_renego_deadlock_fix() {
     use crate::control::thresholds::{
-        KernelSafetyParseResult, KernelSafetyVote, SvoocStat, TrVerify, TrVerifyOutcome,
+        KernelSafetyParseResult, KernelSafetyVote, SvoocSoftExitTracker, SvoocStat, TrVerify,
+        TrVerifyOutcome, SVOOC_EXIT_LOW_VBUS_FALLBACK_MS,
     };
-    use crate::control::{
-        eval_timer_reset_poll, svooc_tr_exit_ready, TickEvent, TimerResetPoll, TimerResetStrategy,
-    };
+    use crate::control::{eval_timer_reset_poll, TickEvent, TimerResetPoll, TimerResetStrategy};
     use crate::device::PlatformCaps;
     use crate::sys::read_trimmed;
 
@@ -7170,21 +7157,46 @@ fn test_timer_reset_strategy_isolation_fault_guards_and_renego_deadlock_fix() {
     assert!(FastProto::Svooc.is_tr_crosstalk(8));
     assert!(!FastProto::Svooc.is_tr_crosstalk(14));
 
-    assert!(svooc_tr_exit_ready(2, 4900, None, None, None, false, 0, 3500));
-    assert!(svooc_tr_exit_ready(6, 5100, None, None, None, false, 0, 3500));
-    assert!(!svooc_tr_exit_ready(14, 4900, None, None, None, false, 0, 3500));
-    assert!(!svooc_tr_exit_ready(2, 6500, None, None, None, false, 4000, 3500));
-    // PKJ110 vooc_online_keep soft-exit path: ct stays 14 on plugged cable while vbus drops <6V
-    assert!(!svooc_tr_exit_ready(14, 5153, Some(false), Some(false), Some(true), true, 1000, 3500));
-    assert!(!svooc_tr_exit_ready(14, 5153, Some(false), Some(false), Some(false), false, 1000, 3500));
-    assert!(svooc_tr_exit_ready(14, 5153, Some(false), Some(false), Some(false), true, 1000, 3500));
-    assert!(!svooc_tr_exit_ready(14, 8600, Some(false), Some(false), Some(false), true, 4000, 3500));
-    // Sustained low-VBUS fallback (>=3.5s) when vooc_* columns are missing or keep stays 1,
-    // but blocked if vooc_started or vooc_charging is still active.
-    assert!(svooc_tr_exit_ready(14, 5153, None, None, None, false, 3500, 3500));
-    assert!(svooc_tr_exit_ready(14, 5153, Some(false), Some(false), Some(true), true, 3500, 3500));
-    assert!(!svooc_tr_exit_ready(14, 5153, Some(true), Some(false), Some(false), true, 4000, 3500));
-    assert!(!svooc_tr_exit_ready(14, 5153, Some(false), Some(true), Some(false), true, 4000, 3500));
+    // Pure stateful Stage 2 soft-exit tracker tests (deterministic virtual clock, no sleep):
+    let mk_b = |ct: i64, vbus: i64, st: Option<bool>, chg: Option<bool>, keep: Option<bool>| {
+        BatteryLog {
+            wired_online: 1,
+            charge_type: ct,
+            wired_vbus_mv: vbus,
+            vooc_started: st,
+            vooc_charging: chg,
+            vooc_online_keep: keep,
+            ..Default::default()
+        }
+    };
+    // Classic path: ct != 14 && vbus < 6000
+    assert!(SvoocSoftExitTracker::new(None, SVOOC_EXIT_LOW_VBUS_FALLBACK_MS).step(&mk_b(2, 4900, None, None, None), 100));
+    assert!(SvoocSoftExitTracker::new(None, SVOOC_EXIT_LOW_VBUS_FALLBACK_MS).step(&mk_b(6, 5100, None, None, None), 100));
+    assert!(!SvoocSoftExitTracker::new(None, SVOOC_EXIT_LOW_VBUS_FALLBACK_MS).step(&mk_b(14, 4900, None, None, None), 100));
+    assert!(!SvoocSoftExitTracker::new(None, SVOOC_EXIT_LOW_VBUS_FALLBACK_MS).step(&mk_b(2, 6500, None, None, None), 5000));
+    // PKJ110 vooc_online_keep soft-exit path: ct stays 14 while vbus < 6V, keep 1 -> 0
+    let mut t_keep = SvoocSoftExitTracker::new(Some(true), SVOOC_EXIT_LOW_VBUS_FALLBACK_MS);
+    assert!(!t_keep.step(&mk_b(14, 5153, Some(false), Some(false), Some(true)), 1000));
+    assert!(!t_keep.step(&mk_b(14, 8600, Some(false), Some(false), Some(false)), 2000));
+    assert!(t_keep.step(&mk_b(14, 5153, Some(false), Some(false), Some(false)), 2500));
+    // Never observed keep=true -> keep=false alone must wait fallback_ms
+    let mut t_nokeep = SvoocSoftExitTracker::new(Some(false), SVOOC_EXIT_LOW_VBUS_FALLBACK_MS);
+    assert!(!t_nokeep.step(&mk_b(14, 5153, Some(false), Some(false), Some(false)), 1000));
+    assert!(!t_nokeep.step(&mk_b(14, 5153, Some(false), Some(false), Some(false)), 4499));
+    assert!(t_nokeep.step(&mk_b(14, 5153, Some(false), Some(false), Some(false)), 4500));
+    // Sustained low-VBUS fallback (>=3.5s) when vooc_* columns are missing or keep stays 1
+    let mut t_none = SvoocSoftExitTracker::new(None, SVOOC_EXIT_LOW_VBUS_FALLBACK_MS);
+    assert!(!t_none.step(&mk_b(14, 5153, None, None, None), 1000));
+    assert!(!t_none.step(&mk_b(14, 5153, None, None, None), 4499));
+    assert!(t_none.step(&mk_b(14, 5153, None, None, None), 4500));
+    // Fallback timer must NOT accumulate while vooc_started or vooc_charging is still true
+    let mut t_active = SvoocSoftExitTracker::new(Some(true), SVOOC_EXIT_LOW_VBUS_FALLBACK_MS);
+    assert!(!t_active.step(&mk_b(14, 5153, Some(true), Some(false), Some(true)), 1000));
+    assert!(!t_active.step(&mk_b(14, 5153, Some(false), Some(true), Some(true)), 5000));
+    // Only once both clear at t=6000 does the 3.5s fallback clock start -> ready at t=9500
+    assert!(!t_active.step(&mk_b(14, 5153, Some(false), Some(false), Some(true)), 6000));
+    assert!(!t_active.step(&mk_b(14, 5153, Some(false), Some(false), Some(true)), 9499));
+    assert!(t_active.step(&mk_b(14, 5153, Some(false), Some(false), Some(true)), 9500));
 
     let caps_all = PlatformCaps {
         has_ufcs_curr: true,
@@ -7359,7 +7371,14 @@ fn test_timer_reset_strategy_isolation_fault_guards_and_renego_deadlock_fix() {
         true,
     );
     assert!(!ctl_sv.engine.is_engaged(), "SVOOC renego=0 must exit Active to Idle immediately");
-    assert!(ctl_sv.engine.session.tr_latched, "SVOOC renego=0 must latch session TR off");
+    assert!(
+        ctl_sv.engine.session.is_tr_latched(FastProto::Svooc),
+        "SVOOC renego=0 must latch SVOOC session TR off"
+    );
+    assert!(
+        !ctl_sv.engine.session.is_tr_latched(FastProto::Ufcs),
+        "SVOOC TR latch must not cross-contaminate UFCS TR"
+    );
 
     // 4. UFCS TR: non-cable OEM safety voter blocks TR; CABLE_MAX_VOTER allows;
     //    renego=0 at 5V exits Active cleanly after 8s grace window (no deadlock).
@@ -7457,7 +7476,14 @@ fn test_timer_reset_strategy_isolation_fault_guards_and_renego_deadlock_fix() {
     assert_eq!(ctl.engine.active().unwrap().renegotiate_until_ms, 228_000);
     let out_grace = ctl.engine.step_tick(&mk_ufcs(229_000, 4800, 900, None));
     assert!(!ctl.engine.is_engaged(), "UFCS renego=0 grace expiry at 5V must exit Active to Idle");
-    assert!(ctl.engine.session.tr_latched, "UFCS grace expiry at 5V must latch session TR off");
+    assert!(
+        ctl.engine.session.is_tr_latched(FastProto::Ufcs),
+        "UFCS grace expiry at 5V must latch UFCS session TR off"
+    );
+    assert!(
+        !ctl.engine.session.is_tr_latched(FastProto::Svooc),
+        "UFCS TR latch must not cross-contaminate SVOOC TR"
+    );
     assert!(
         out_grace.events.iter().any(|e| matches!(e, TickEvent::Log(m) if m.contains("TIMER_RESET_GRACE_EXPIRED"))),
         "must log TIMER_RESET_GRACE_EXPIRED"
@@ -7491,22 +7517,29 @@ fn test_timer_reset_strategy_isolation_fault_guards_and_renego_deadlock_fix() {
         done_ev.iter().any(|e| matches!(e, TickEvent::Log(m) if m.contains("TR_VERIFY armed proto=15"))),
         "UFCS renego=1 must arm unified TrVerify"
     );
-    assert!(ctl_u.engine.session.tr_verify.is_some());
+    assert!(ctl_u.engine.active().unwrap().tr_verify.is_some());
     // Transient discharging=true at +2s (within 8s CP startup grace) must NOT cancel TrVerify
     let mut dis_obs = mk_ufcs(202_000, 8100, 0, None);
     dis_obs.batt.as_mut().unwrap().discharging = true;
     let _ = ctl_u.engine.step_tick(&dis_obs);
     assert!(
-        ctl_u.engine.session.tr_verify.is_some(),
+        ctl_u.engine.active().unwrap().tr_verify.is_some(),
         "transient discharging during 8s UFCS CP startup grace must not cancel TrVerify"
     );
     // Drive target up to 9100 while adapter stays thermally saturated at 5900mA until +41s -> TR_LATCH
     ctl_u.engine.active_mut().unwrap().target = BusMa(9100);
     let _ = ctl_u.engine.step_tick(&mk_ufcs(215_000, 9100, 5900, None));
-    assert!(!ctl_u.engine.session.tr_latched);
+    assert!(!ctl_u.engine.session.is_tr_latched(FastProto::Ufcs));
     let out_latch = ctl_u.engine.step_tick(&mk_ufcs(241_000, 9100, 5900, None));
-    assert!(ctl_u.engine.session.tr_latched, "UFCS 40s non-recovery must latch session TR");
-    assert!(ctl_u.engine.session.tr_verify.is_none());
+    assert!(
+        ctl_u.engine.session.is_tr_latched(FastProto::Ufcs),
+        "UFCS 40s non-recovery must latch UFCS session TR"
+    );
+    assert!(
+        !ctl_u.engine.session.is_tr_latched(FastProto::Svooc),
+        "UFCS TR latch must remain isolated from SVOOC"
+    );
+    assert!(ctl_u.engine.active().unwrap().tr_verify.is_none());
     assert!(
         out_latch.events.iter().any(|e| matches!(e, TickEvent::Log(m) if m.contains("TR_LATCH proto=15 reason=no_recovery_40s"))),
         "must log TR_LATCH proto=15 reason=no_recovery_40s"
@@ -7619,7 +7652,7 @@ fn test_svooc_tr_audit_fixes_restore_retry_pre_ap_seen_and_self_limits() {
     ctl_r.run_svooc_disable_timer_reset_io(FastProto::Svooc, "adapter_throttle");
     assert!(ctl_r.engine.is_engaged(), "transient VOOC_DISABLE=1 failure must keep Active");
     assert_eq!(ctl_r.engine.session.timer_reset_count, 0);
-    assert!(!ctl_r.engine.session.tr_latched);
+    assert!(!ctl_r.engine.session.is_tr_latched(FastProto::Svooc));
     fs::remove_dir(&vooc_fa).unwrap();
     fs::write(&vooc_fa, vooc_orig).unwrap();
     assert!(ctl_r.restore_temp_proto_disable());
@@ -7674,7 +7707,7 @@ fn test_svooc_tr_audit_fixes_restore_retry_pre_ap_seen_and_self_limits() {
     assert_eq!(parsed_active.vooc_online_keep, Some(true));
     // Stay in ct=14, vbus=5153, started=0, charging=0, keep=1 -> must NOT exit early
     write_keep_row(5153, 0, 0, 1);
-    let (early_ok, _) = ctl_r.wait_svooc_soft_exit_with_fallback(80, 15, 10, 3500);
+    let (early_ok, _) = ctl_r.wait_svooc_soft_exit(80, 15, 10);
     assert!(!early_ok, "must wait while vooc_online_keep=1 before check_charger_out_work finishes");
     // Transition keep: 1 -> 0 in background while ct stays 14 -> must succeed promptly
     let content_bg2 = env.content_file.clone();
@@ -7683,19 +7716,14 @@ fn test_svooc_tr_audit_fixes_restore_retry_pre_ap_seen_and_self_limits() {
         let row = ",361,360,3890,3888,-1077,19,19,1,14,0,1077,5153,19,0,4560,9100,2000,1,100,1100,6100,1,0,0,0\n";
         fs::write(&content_bg2, row).unwrap();
     });
-    let (keep_ok, keep_batt) = ctl_r.wait_svooc_soft_exit_with_fallback(500, 15, 20, 3500);
+    let (keep_ok, keep_batt) = ctl_r.wait_svooc_soft_exit(500, 15, 20);
     bg2.join().unwrap();
     assert!(keep_ok, "PKJ110 soft exit (ct=14, vbus=5153, keep 1->0) must succeed");
     assert_eq!(keep_batt.unwrap().vooc_online_keep, Some(false));
-
-    // 3c. Fallback path when vooc_* columns are missing: sustained low VBUS passes, HV times out
     fs::write(&env.head_file, head).unwrap();
-    write_batt(14, 5153);
-    let (fb_ok, _) = ctl_r.wait_svooc_soft_exit_with_fallback(400, 15, 15, 60);
-    assert!(fb_ok, "sustained low-VBUS fallback must pass when vooc_* columns are absent");
     write_batt(14, 8900);
-    let (hv_ok, _) = ctl_r.wait_svooc_soft_exit_with_fallback(80, 15, 15, 40);
-    assert!(!hv_ok, "high VBUS (>=6000mV) must never satisfy soft-exit fallback");
+    let (hv_ok, _) = ctl_r.wait_svooc_soft_exit(80, 15, 15);
+    assert!(!hv_ok, "high VBUS (>=6000mV) must never satisfy soft-exit");
 
     // 4. Stage 2 HV exit timeout (renego=0 while still ct=14 && vbus=8900) keeps Active & thermal.ith_cur
     ctl_r.engine.session.thermal.ith_cur = 6500;
@@ -7720,7 +7748,7 @@ fn test_svooc_tr_audit_fixes_restore_retry_pre_ap_seen_and_self_limits() {
     assert!(ctl_r.engine.is_engaged(), "HV ct=14 exit timeout must stay Active");
     assert_eq!(ctl_r.engine.session.thermal.ith_cur, 6500, "thermal.ith_cur must be preserved");
     assert!(ctl_r.engine.active().unwrap().saw_high_v);
-    assert!(ctl_r.engine.session.tr_latched);
+    assert!(ctl_r.engine.session.is_tr_latched(FastProto::Svooc));
 
     // 5. TrVerify self-limit cancellations (ratchet.cap, eff.stop, same-tick CP_HEADROOM cut)
     env.dry_run = true;
@@ -7731,27 +7759,27 @@ fn test_svooc_tr_audit_fixes_restore_retry_pre_ap_seen_and_self_limits() {
         ctl_v.apply_tick_output(out);
     }
     // 5a: ratchet.cap < req cancels without latching
-    ctl_v.engine.session.tr_verify = Some(TrVerify::new(BusMa(9000), 30_000));
+    ctl_v.engine.active_mut().unwrap().tr_verify = Some(TrVerify::new(BusMa(9000), 30_000));
     ctl_v.engine.active_mut().unwrap().pid.ratchet.cap = Some(BusMa(7000));
     let out_r = ctl_v.engine.step_tick(&mk_sv(31_000, 9200, 6800, 4400));
-    assert!(ctl_v.engine.session.tr_verify.is_none());
-    assert!(!ctl_v.engine.session.tr_latched);
+    assert!(ctl_v.engine.active().unwrap().tr_verify.is_none());
+    assert!(!ctl_v.engine.session.is_tr_latched(FastProto::Svooc));
     assert!(out_r.events.iter().any(|e| matches!(e, TickEvent::Log(m) if m.contains("TR_VERIFY cancelled"))));
 
     // 5b: vbat >= eff.stop cancels without latching
     ctl_v.engine.active_mut().unwrap().pid.ratchet.cap = None;
-    ctl_v.engine.session.tr_verify = Some(TrVerify::new(BusMa(9000), 32_000));
+    ctl_v.engine.active_mut().unwrap().tr_verify = Some(TrVerify::new(BusMa(9000), 32_000));
     let stop_mv = ctl_v.engine.eff.stop;
     let _ = ctl_v.engine.step_tick(&mk_sv(33_000, 9200, 7200, stop_mv));
-    assert!(ctl_v.engine.session.tr_verify.is_none());
-    assert!(!ctl_v.engine.session.tr_latched);
+    assert!(ctl_v.engine.active().unwrap().tr_verify.is_none());
+    assert!(!ctl_v.engine.session.is_tr_latched(FastProto::Svooc));
 
     // 5c: same-tick ordering inversion — CP_HEADROOM on the 3rd relapse tick (ibat=7200 < req=8100)
     //     must cancel TrVerify before TrVerify::step() can latch `relapse_under_60s`.
     let mut v_rel2 = TrVerify::new(BusMa(9000), 30_000);
     v_rel2.recovered_at_ms = Some(30_000);
     v_rel2.relapse_hits = 2;
-    ctl_v.engine.session.tr_verify = Some(v_rel2);
+    ctl_v.engine.active_mut().unwrap().tr_verify = Some(v_rel2);
     ctl_v.engine.active_mut().unwrap().target = BusMa(8500);
     ctl_v.engine.active_mut().unwrap().pid.last_vbus_cut_ms = 0;
     let out_cp = ctl_v.engine.step_tick(&mk_sv(35_000, 9900, 7200, 4400));
@@ -7759,45 +7787,54 @@ fn test_svooc_tr_audit_fixes_restore_retry_pre_ap_seen_and_self_limits() {
         out_cp.events.iter().any(|e| matches!(e, TickEvent::Log(m) if m.contains("TR_VERIFY cancelled (cut=CP_HEADROOM"))),
         "CP_HEADROOM cut must cancel TrVerify on the same tick even on 3rd relapse hit"
     );
-    assert!(ctl_v.engine.session.tr_verify.is_none());
-    assert!(!ctl_v.engine.session.tr_latched);
+    assert!(ctl_v.engine.active().unwrap().tr_verify.is_none());
+    assert!(!ctl_v.engine.session.is_tr_latched(FastProto::Svooc));
 
     // 5d: PID raise limiters (vbat >= eff.warn, ir_drop_hold, vbus_hold_raise) cancel when target < req
     //     even past the 40s recovery deadline.
     let (vbus_warn, _) = crate::control::cp_vbus_headroom_bounds();
     let warn_mv = ctl_v.engine.eff.warn;
-    ctl_v.engine.session.tr_verify = Some(TrVerify::new(BusMa(9000), 10_000));
+    ctl_v.engine.active_mut().unwrap().tr_verify = Some(TrVerify::new(BusMa(9000), 10_000));
     ctl_v.engine.active_mut().unwrap().target = BusMa(7000);
     let _ = ctl_v.engine.step_tick(&mk_sv(60_000, 9200, 7000, warn_mv));
-    assert!(ctl_v.engine.session.tr_verify.is_none());
-    assert!(!ctl_v.engine.session.tr_latched, "vbat>=eff.warn must cancel instead of latching");
+    assert!(ctl_v.engine.active().unwrap().tr_verify.is_none());
+    assert!(
+        !ctl_v.engine.session.is_tr_latched(FastProto::Svooc),
+        "vbat>=eff.warn must cancel instead of latching"
+    );
 
-    ctl_v.engine.session.tr_verify = Some(TrVerify::new(BusMa(9000), 10_000));
+    ctl_v.engine.active_mut().unwrap().tr_verify = Some(TrVerify::new(BusMa(9000), 10_000));
     ctl_v.engine.active_mut().unwrap().target = BusMa(7000);
     ctl_v.engine.active_mut().unwrap().pid.ir_drop_hold = true;
     let _ = ctl_v.engine.step_tick(&mk_sv(61_000, 9200, 7000, 4400));
-    assert!(ctl_v.engine.session.tr_verify.is_none());
-    assert!(!ctl_v.engine.session.tr_latched, "ir_drop_hold must cancel instead of latching");
+    assert!(ctl_v.engine.active().unwrap().tr_verify.is_none());
+    assert!(
+        !ctl_v.engine.session.is_tr_latched(FastProto::Svooc),
+        "ir_drop_hold must cancel instead of latching"
+    );
 
     ctl_v.engine.active_mut().unwrap().pid.ir_drop_hold = false;
-    ctl_v.engine.session.tr_verify = Some(TrVerify::new(BusMa(9000), 10_000));
+    ctl_v.engine.active_mut().unwrap().tr_verify = Some(TrVerify::new(BusMa(9000), 10_000));
     ctl_v.engine.active_mut().unwrap().target = BusMa(7000);
     let _ = ctl_v.engine.step_tick(&mk_sv(62_000, vbus_warn, 7000, 4400));
-    assert!(ctl_v.engine.session.tr_verify.is_none());
-    assert!(!ctl_v.engine.session.tr_latched, "vbus_hold_raise must cancel instead of latching");
+    assert!(ctl_v.engine.active().unwrap().tr_verify.is_none());
+    assert!(
+        !ctl_v.engine.session.is_tr_latched(FastProto::Svooc),
+        "vbus_hold_raise must cancel instead of latching"
+    );
 
-    // 6. PROTO_SWITCH (14 -> 15 -> 14 after >40s) clears stale tr_verify so no false latch fires
-    ctl_v.engine.session.tr_verify = Some(TrVerify::new(BusMa(9000), 62_000));
+    // 6. PROTO_SWITCH (14 -> 15 -> 14 after >40s) auto-drops old ActiveSession::tr_verify
+    ctl_v.engine.active_mut().unwrap().tr_verify = Some(TrVerify::new(BusMa(9000), 62_000));
     let mut ufcs_obs = mk_sv(63_000, 9200, 7000, 4400);
     ufcs_obs.batt.as_mut().unwrap().charge_type = 15;
     let _ = ctl_v.engine.step_tick(&ufcs_obs);
     assert!(
-        ctl_v.engine.session.tr_verify.is_none(),
-        "PROTO_SWITCH 14->15 must clear stale tr_verify"
+        ctl_v.engine.active().unwrap().tr_verify.is_none(),
+        "PROTO_SWITCH 14->15 must auto-drop stale ActiveSession::tr_verify"
     );
     let _ = ctl_v.engine.step_tick(&mk_sv(120_000, 9200, 7000, 4400));
     assert!(
-        !ctl_v.engine.session.tr_latched,
+        !ctl_v.engine.session.is_tr_latched(FastProto::Svooc),
         "returning to SVOOC >40s after PROTO_SWITCH must not falsely latch no_recovery_40s"
     );
 

@@ -371,6 +371,8 @@ pub struct ActiveSession {
     pub drop_lo_since_ms: u64,
     pub gate_log_ms: u64,
     pub last_timer_reset_ms: u64,
+    /// Active post-`TIMER_RESET` recovery/hold verifier (auto-dropped on any exit or protocol switch).
+    pub tr_verify: Option<TrVerify>,
     pub failsafe_hits: i64,
     pub failsafe_since_ms: u64,
     pub failsafe_last_hit_ms: u64,
@@ -404,6 +406,7 @@ impl ActiveSession {
             drop_lo_since_ms: 0,
             gate_log_ms: 0,
             last_timer_reset_ms: now_ms,
+            tr_verify: None,
             failsafe_hits: 0,
             failsafe_since_ms: 0,
             failsafe_last_hit_ms: 0,
@@ -451,15 +454,24 @@ pub struct SessionMemory {
     pub drop_soc_ref: i64,
     pub drop_temp_ref: i64,
     pub timer_reset_count: i64,
-    /// Session latch disabling on-demand Timer Reset (UFCS / AP-SVOOC) after a failed reset or relapse.
-    pub tr_latched: bool,
-    /// Active post-`TIMER_RESET` recovery/hold verifier shared across UFCS and AP-SVOOC.
-    pub tr_verify: Option<TrVerify>,
+    /// Per-protocol bitmask (`FastProto::tr_latch_bit()`) disabling on-demand Timer Reset
+    /// after a failed reset or relapse without cross-contaminating other protocols.
+    pub tr_latched_mask: u8,
     pub proto_lost_hits: i64,
     pub failsafe_trip_count: u8,
     pub ovp_cap_ma: Option<BusMa>,
     pub ovp_backoff_mv: i64,
     pub conservative_cell: bool,
+}
+
+impl SessionMemory {
+    pub const fn is_tr_latched(&self, proto: FastProto) -> bool {
+        (self.tr_latched_mask & proto.tr_latch_bit()) != 0
+    }
+
+    pub fn latch_tr(&mut self, proto: FastProto) {
+        self.tr_latched_mask |= proto.tr_latch_bit();
+    }
 }
 
 pub struct ControlEngine {
@@ -657,9 +669,13 @@ impl ControlEngine {
         self.write_fail = true;
     }
 
-    pub fn latch_tr_unavailable(&mut self) {
-        self.session.tr_latched = true;
-        self.session.tr_verify = None;
+    pub fn latch_tr_unavailable(&mut self, proto: FastProto) {
+        self.session.latch_tr(proto);
+        if let Some(a) = self.active_mut() {
+            if a.proto == proto {
+                a.tr_verify = None;
+            }
+        }
     }
 
     pub fn on_clear_chg_disable_failed(&mut self) {
@@ -1037,7 +1053,6 @@ impl ControlEngine {
         self.phase = next;
         self.write_fail = false;
         self.last_chgtype = 0;
-        self.session.tr_verify = None;
         self.session.thermal.hist.clear();
         self.session.thermal.hist_last_ms = 0;
         self.session.thermal.pred = 0;
@@ -1514,12 +1529,12 @@ impl ControlEngine {
                 if pre_peak.0 >= timer_reset_floor(eff_cap).0 {
                     let v = TrVerify::new(pre_peak, post_now_ms);
                     tr_armed_req = Some((proto.chgtype(), pre_peak.0, v.req_ibus_ma()));
-                    self.session.tr_verify = Some(v);
+                    a.tr_verify = Some(v);
                 } else {
-                    self.session.tr_verify = None;
+                    a.tr_verify = None;
                 }
             } else {
-                self.session.tr_verify = None;
+                a.tr_verify = None;
                 if strat == TimerResetStrategy::VoocDisableCycle {
                     if still_hv_svooc {
                         svooc_failed_stay_active = true;
@@ -1550,14 +1565,13 @@ impl ControlEngine {
         }
         if svooc_failed_stay_active {
             // Stage 2 timed out while still in high-voltage SVOOC: latch TR off without clearing `thermal.ith_cur`.
-            self.session.tr_latched = true;
-            self.session.tr_verify = None;
+            self.session.latch_tr(FastProto::Svooc);
             Self::log(
                 &mut ev,
                 "TR_LATCH proto=14 reason=exit_timeout_stay_active -> keep Active & thermal".to_string(),
             );
         } else if svooc_failed_release {
-            self.session.tr_latched = true;
+            self.session.latch_tr(FastProto::Svooc);
             Self::log(
                 &mut ev,
                 "TR_LATCH proto=14 reason=renego_failed -> release to stock".to_string(),
@@ -2070,8 +2084,8 @@ impl ControlEngine {
         let renego_ready = FastProto::from_chgtype(self.batt.charge_type).is_some_and(|p| {
             self.proto_eligible(p, obs.cvchg_loaded, obs.svooc_stat.as_ref()) && self.cap_valid
         });
-        let grace_expired_release = {
-            let mut expired_release = false;
+        let grace_expired_proto = {
+            let mut expired_proto = None;
             if let ChargePhase::Active(a) = &mut self.phase {
                 if a.renegotiate_until_ms != 0 {
                     let hit_competing = a.proto.is_tr_crosstalk(self.batt.charge_type);
@@ -2084,17 +2098,17 @@ impl ControlEngine {
                         let v_ok = FastProto::from_chgtype(self.batt.charge_type)
                             .is_some_and(|p| self.batt.wired_vbus_mv > p.high_v_mv());
                         if !renego_ready || !v_ok {
-                            expired_release = true;
+                            expired_proto = Some(a.proto);
                         }
                     } else if !renego_ready {
                         return Some(self.finish_tick(obs, std::mem::take(ev), 1000, false));
                     }
                 }
             }
-            expired_release
+            expired_proto
         };
-        if grace_expired_release {
-            self.session.tr_latched = true;
+        if let Some(expired_proto) = grace_expired_proto {
+            self.session.latch_tr(expired_proto);
             Self::log(
                 ev,
                 format!(
@@ -2117,7 +2131,6 @@ impl ControlEngine {
             self.session.ovp_cap_ma = None;
             self.session.ovp_backoff_mv = 0;
             self.session.conservative_cell = false;
-            self.session.tr_verify = None;
             if self.is_engaged() {
                 if let Some(np) = FastProto::from_chgtype(next).filter(|&p| {
                     self.proto_eligible(p, obs.cvchg_loaded, obs.svooc_stat.as_ref())
@@ -2317,7 +2330,7 @@ impl ControlEngine {
             let vphy_gate_ok = a.proto != FastProto::Svooc
                 || obs.svooc_stat.is_some_and(|s| s.vphy_warm_act)
                 || self.batt.batt_temp < 430;
-            let tr_latched = self.session.tr_latched;
+            let tr_latched = self.session.is_tr_latched(a.proto);
             let mut tr = None;
             let tr_ok = self.cfg.timer_reset_enable == 1
                 && supports_tr
@@ -2586,7 +2599,7 @@ impl ControlEngine {
         if !ctx.proto.supports_timer_reset() {
             return;
         }
-        let Some(mut v) = self.session.tr_verify.take() else {
+        let Some(mut v) = self.active_mut().and_then(|a| a.tr_verify.take()) else {
             return;
         };
         let req = v.req_ibus_ma();
@@ -2630,7 +2643,11 @@ impl ControlEngine {
             || raise_limited_below_req;
         let proto_ct = ctx.proto.chgtype();
         match v.step(now, ctx.ibat_ibus, own_limited) {
-            TrVerifyOutcome::Pending => self.session.tr_verify = Some(v),
+            TrVerifyOutcome::Pending => {
+                if let Some(a) = self.active_mut() {
+                    a.tr_verify = Some(v);
+                }
+            }
             TrVerifyOutcome::Passed => {
                 Self::log(
                     ev,
@@ -2662,7 +2679,7 @@ impl ControlEngine {
                 );
             }
             TrVerifyOutcome::LatchFailed(why) => {
-                self.session.tr_latched = true;
+                self.session.latch_tr(ctx.proto);
                 Self::log(
                     ev,
                     format!(
@@ -2941,7 +2958,7 @@ impl ControlEngine {
             self.session.conservative_cell = true;
         }
         // Cancel post-TR verifier immediately on any own emergency/protection cut.
-        if let Some(v) = self.session.tr_verify.take() {
+        if let Some(v) = self.active_mut().and_then(|a| a.tr_verify.take()) {
             Self::log(
                 &mut ev,
                 format!(

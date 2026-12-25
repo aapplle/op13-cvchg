@@ -28,11 +28,9 @@ use crate::sys::{
     classify_module_argv, clear_all_forces, clear_control_forces, clear_kernel_hooks_opts, cv_set,
     cvchg_loaded, epoch_secs, epoch_secs_f64, find_cmd, format_hms, ht_hold_clear, ht_hold_exists,
     ht_hold_set, is_valid_cell_vbat_mv, mmi_restore, now_ms, parse_kernel_bool, pid_alive,
-    plc_bypass_status, read_adapter_imax, read_battery_log, read_num_val, read_proc_argv,
-    read_trimmed, read_ufcs_base_max, set_disable_node, shell_temp_inject_active,
-    shell_temp_inject_clear,
-    shell_temp_inject_set, sync_plc_force_buck, sync_protocol_disables, vset, write_atomic,
-    BatteryLog, SysEnv,
+    plc_bypass_status, read_battery_log, read_num_val, read_proc_argv, read_trimmed,
+    set_disable_node, shell_temp_inject_active, shell_temp_inject_clear, shell_temp_inject_set,
+    sync_plc_force_buck, sync_protocol_disables, vset, write_atomic, BatteryLog, SysEnv,
 };
 use crate::units::BusMa;
 
@@ -68,16 +66,17 @@ use proto::TimerResetStrategy as TrStrategy;
 pub use thermal::{thermal_anti_windup_margin, TfgGuardState, ThermalInput, ThermalState};
 pub use thresholds::{
     effective_temp_bounds_with_svooc, file_meta_sig, parse_svooc_stat, parse_warm_stat,
-    read_effective_temp_bounds, read_kernel_safety, read_svooc_stat, read_tfg_stat,
-    read_warm_stat, timer_reset_poll_should_break,
+    read_effective_temp_bounds, read_proto_status_votes, read_svooc_stat, read_tfg_stat,
+    read_warm_stat, timer_reset_poll_should_break, SvoocSoftExitTracker,
+    SVOOC_EXIT_LOW_VBUS_FALLBACK_MS,
 };
 #[cfg(test)]
 pub use thresholds::{
     compute_eff_thresholds, compute_eff_thresholds_full, compute_eff_thresholds_with_ladder,
     effective_temp_bounds, effective_temp_bounds_for_proto, eval_timer_reset_throttle,
     ibat_to_ibus_ma, need_ladder_hook, parse_kernel_safety_votes, parse_tfg_stat,
-    should_conservative_engage, timer_reset_floor, timer_reset_peak_drop_req, EffThresholds,
-    FullTermOutcome, FullTermSample, FullTermTracker, KernelSafetyShadowTracker,
+    read_kernel_safety, should_conservative_engage, timer_reset_floor, timer_reset_peak_drop_req,
+    EffThresholds, FullTermOutcome, FullTermSample, FullTermTracker, KernelSafetyShadowTracker,
     SustainedPeakTracker, PPS_SAFE_CLAMP_NO_LADDER_MV, SUSTAINED_PEAK_WINDOW_MS,
 };
 
@@ -115,49 +114,6 @@ pub(crate) enum TimerResetPoll {
     Continue,
     Renegotiated,
     CompetingProto,
-}
-
-/// Minimum sustained low-VBUS (`< 6000 mV`) duration when `charge_type` stays `14`
-/// without `vooc_online_keep: 1 -> 0` confirmation (covers 3.0s `oplus_vooc_check_charger_out_work` + 500ms margin).
-pub(crate) const SVOOC_EXIT_LOW_VBUS_FALLBACK_MS: u64 = 3_500;
-
-/// Pure predicate for Stage 2 of AP-SVOOC `VOOC_DISABLE` soft exit:
-/// - Classic path: `charge_type != 14 && vbus < 6000 mV`
-/// - `vooc_online_keep` soft-exit path (`oplus_vooc_check_charger_out_work` on ColorOS `oplus_chg_v2.ko`):
-///   when the cable stays plugged in, `charge_type` stays `14`, `oplus_vooc_fastchg_exit` clears
-///   `vooc_started=0` & `vooc_charging=0` and drops `vbus < 6000 mV`, and 3.0s later
-///   `check_charger_out_work` clears `vooc_online_keep: 1 -> 0`.
-/// - Fallback path (for missing `vooc_*` columns or variants that never toggle `vooc_online_keep`):
-///   `vbus < 6000 mV` sustained for `>= fallback_ms` while `vooc_started != Some(true)` and
-///   `vooc_charging != Some(true)`.
-#[allow(clippy::too_many_arguments)]
-pub(crate) const fn svooc_tr_exit_ready(
-    ct: i64,
-    vbus: i64,
-    vooc_started: Option<bool>,
-    vooc_charging: Option<bool>,
-    vooc_online_keep: Option<bool>,
-    saw_online_keep_true: bool,
-    low_vbus_elapsed_ms: u64,
-    fallback_ms: u64,
-) -> bool {
-    if vbus >= 6000 {
-        return false;
-    }
-    if ct != ActiveProto::Svooc.chgtype() {
-        return true;
-    }
-    if saw_online_keep_true
-        && matches!(
-            (vooc_started, vooc_charging, vooc_online_keep),
-            (Some(false), Some(false), Some(false))
-        )
-    {
-        return true;
-    }
-    low_vbus_elapsed_ms >= fallback_ms
-        && !matches!(vooc_started, Some(true))
-        && !matches!(vooc_charging, Some(true))
 }
 
 /// Pure symmetric evaluator for post-reset polling (renegotiation & competing CPA crosstalk).
@@ -209,28 +165,45 @@ pub(crate) enum ShellInjectLogAction {
     Silent,
 }
 
-/// Pure helper deciding whether a successful `shell_temp_inject_set()` emits `on`,
-/// a throttled `rearm` summary, or stays silent while maintaining `(rearm_count, last_rearm_log_ms)`.
-pub(crate) fn eval_shell_inject_log(
-    prev_val: Option<i64>,
-    new_val: i64,
-    now_ms: u64,
-    rearm_count: &mut u64,
-    last_rearm_log_ms: &mut u64,
-) -> ShellInjectLogAction {
-    if prev_val != Some(new_val) {
-        *rearm_count = 0;
-        *last_rearm_log_ms = 0;
-        return ShellInjectLogAction::On;
+/// Stateful I/O-layer tracker for `shell_back/emul_temp` injection target and throttled rearm logs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ShellInjectTracker {
+    pub(crate) val: Option<i64>,
+    pub(crate) rearm_count: u64,
+    pub(crate) last_rearm_log_ms: u64,
+}
+
+impl ShellInjectTracker {
+    pub(crate) const fn is_active(&self) -> bool {
+        self.val.is_some()
     }
-    *rearm_count = rearm_count.saturating_add(1);
-    if *rearm_count == 1
-        || now_ms.saturating_sub(*last_rearm_log_ms) >= SHELL_INJECT_REARM_LOG_INTERVAL_MS
-    {
-        *last_rearm_log_ms = now_ms;
-        ShellInjectLogAction::Rearm(*rearm_count)
-    } else {
-        ShellInjectLogAction::Silent
+
+    /// Record a successful `shell_temp_inject_set()` write and decide its log action.
+    pub(crate) fn record_write(&mut self, new_val: i64, now_ms: u64) -> ShellInjectLogAction {
+        if self.val != Some(new_val) {
+            self.val = Some(new_val);
+            self.rearm_count = 0;
+            self.last_rearm_log_ms = 0;
+            return ShellInjectLogAction::On;
+        }
+        self.rearm_count = self.rearm_count.saturating_add(1);
+        if self.rearm_count == 1
+            || now_ms.saturating_sub(self.last_rearm_log_ms) >= SHELL_INJECT_REARM_LOG_INTERVAL_MS
+        {
+            self.last_rearm_log_ms = now_ms;
+            ShellInjectLogAction::Rearm(self.rearm_count)
+        } else {
+            ShellInjectLogAction::Silent
+        }
+    }
+
+    /// Reset tracker state and return accumulated rearm count for exit summary logging.
+    pub(crate) fn clear(&mut self) -> u64 {
+        let rearms = self.rearm_count;
+        self.val = None;
+        self.rearm_count = 0;
+        self.last_rearm_log_ms = 0;
+        rearms
     }
 }
 
@@ -381,9 +354,7 @@ struct HwReconciler {
     svooc_full_on: bool,
     svooc_warm_on: bool,
     svooc_init_cap_ma: i64,
-    shell_inject_val: Option<i64>,
-    shell_inject_rearm_count: u64,
-    shell_inject_rearm_last_log_ms: u64,
+    shell_inject: ShellInjectTracker,
     ladder_mv_last: i64,
     ladder_fail_logged: bool,
 }
@@ -434,9 +405,10 @@ impl HwReconciler {
         self.pdo_on = false;
         self.svooc_full_on = false;
         self.svooc_warm_on = false;
-        self.shell_inject_val = None;
-        self.shell_inject_rearm_count = 0;
-        self.shell_inject_rearm_last_log_ms = 0;
+        let rearms = self.shell_inject.clear();
+        if rearms > 0 {
+            log_line(&format!("SHELL_INJECT off (rearms={})", rearms));
+        }
     }
 
     fn sync_hooks(&mut self, env: &SysEnv, h: DesiredHooks, engine: &mut ControlEngine, now_t: u64) {
@@ -520,17 +492,9 @@ impl HwReconciler {
         }
 
         if let Some(val) = h.shell_inject_val {
-            if self.shell_inject_val != Some(val) || !shell_temp_inject_active(env) {
+            if self.shell_inject.val != Some(val) || !shell_temp_inject_active(env) {
                 if let Some(tz) = shell_temp_inject_set(env, val) {
-                    let action = eval_shell_inject_log(
-                        self.shell_inject_val,
-                        val,
-                        now_t,
-                        &mut self.shell_inject_rearm_count,
-                        &mut self.shell_inject_rearm_last_log_ms,
-                    );
-                    self.shell_inject_val = Some(val);
-                    match action {
+                    match self.shell_inject.record_write(val, now_t) {
                         ShellInjectLogAction::On => {
                             log_line(&format!("SHELL_INJECT on val={} tz={}", val, tz.display()));
                         }
@@ -546,12 +510,9 @@ impl HwReconciler {
                     }
                 }
             }
-        } else if self.shell_inject_val.is_some() || env.shell_inject_file().is_file() {
+        } else if self.shell_inject.is_active() || env.shell_inject_file().is_file() {
             shell_temp_inject_clear(env);
-            let rearms = self.shell_inject_rearm_count;
-            self.shell_inject_val = None;
-            self.shell_inject_rearm_count = 0;
-            self.shell_inject_rearm_last_log_ms = 0;
+            let rearms = self.shell_inject.clear();
             if rearms > 0 {
                 log_line(&format!("SHELL_INJECT off (rearms={})", rearms));
             } else {
@@ -964,20 +925,17 @@ impl Controller {
         };
         let batt = self.fetch_valid_batt();
         let now = now_ms();
-        let (adp, cpa, aimax, base_max, ks) =
-            batt.as_ref().map_or((0, 0, 0, 0, Default::default()), |b| {
-                (
-                    read_num_val(&self.env.adp_file),
-                    read_num_val(&self.env.cpa_file),
-                    if b.charge_type == 15 { read_adapter_imax(&self.env) } else { 0 },
-                    if b.charge_type == 15 { read_ufcs_base_max(&self.env) } else { 0 },
-                    if ActiveProto::from_chgtype(b.charge_type).is_some() {
-                        read_kernel_safety(&self.env, b.charge_type)
-                    } else {
-                        Default::default()
-                    },
-                )
-            });
+        let (adp, cpa, votes) = batt.as_ref().map_or((0, 0, Default::default()), |b| {
+            (
+                read_num_val(&self.env.adp_file),
+                read_num_val(&self.env.cpa_file),
+                if ActiveProto::from_chgtype(b.charge_type).is_some() {
+                    read_proto_status_votes(&self.env, b.charge_type)
+                } else {
+                    Default::default()
+                },
+            )
+        });
         let (plc_on, plc_status) = plc_bypass_status(&self.env);
         let health = self.engine.needs_health_check(now).then(|| HealthSample {
             puc_stat: read_trimmed(&self.env.cvchg_param_dir.join("puc_stat")),
@@ -991,7 +949,7 @@ impl Controller {
             svooc_full_on: self.rec.svooc_full_on,
             svooc_warm_on: self.rec.svooc_warm_on,
             svooc_init_cap_ma: read_num_val(&self.env.cvchg_param_dir.join("svooc_init_cap_ma")),
-            shell_inject_on: self.rec.shell_inject_val.is_some(),
+            shell_inject_on: self.rec.shell_inject.is_active(),
         });
         TickObs {
             now_ms: now,
@@ -999,8 +957,8 @@ impl Controller {
             batt,
             adapter_power: adp,
             cpa_power: cpa,
-            adapter_imax: aimax,
-            ufcs_base_max: base_max,
+            adapter_imax: votes.adapter_imax,
+            ufcs_base_max: votes.ufcs_base_max,
             warm_stat: read_warm_stat(&self.env),
             svooc_stat: read_svooc_stat(&self.env),
             tfg_stat: read_tfg_stat(&self.env),
@@ -1008,7 +966,7 @@ impl Controller {
             plc_on,
             plc_status,
             ht_hold_exists: ht_hold_exists(&self.env),
-            kernel_safety: ks,
+            kernel_safety: votes.kernel_safety,
             health,
         }
     }
@@ -1215,29 +1173,16 @@ impl Controller {
 
     /// Stage 2 helper: poll until AP-VOOCPHY exits and 3.0s `check_charger_out_work` completes.
     pub(crate) fn wait_svooc_soft_exit(&self, budget_ms: u64, step_ms: u64, settle_ms: u64) -> (bool, Option<BatteryLog>) {
-        self.wait_svooc_soft_exit_with_fallback(
-            budget_ms,
-            step_ms,
-            settle_ms,
-            SVOOC_EXIT_LOW_VBUS_FALLBACK_MS,
-        )
-    }
-
-    pub(crate) fn wait_svooc_soft_exit_with_fallback(
-        &self,
-        budget_ms: u64,
-        step_ms: u64,
-        settle_ms: u64,
-        fallback_ms: u64,
-    ) -> (bool, Option<BatteryLog>) {
         if self.env.dry_run {
             return (true, None);
         }
         let mut exit_ok = false;
         let mut latest_batt = None;
         let mut offline_hits = 0u32;
-        let mut saw_online_keep_true = self.engine.batt.vooc_online_keep == Some(true);
-        let mut low_vbus_since: Option<u64> = None;
+        let mut tracker = SvoocSoftExitTracker::new(
+            self.engine.batt.vooc_online_keep,
+            SVOOC_EXIT_LOW_VBUS_FALLBACK_MS,
+        );
         let exit_start = now_ms();
         while now_ms().saturating_sub(exit_start) < budget_ms
             && !STOP_REQUESTED.load(Ordering::Relaxed)
@@ -1246,32 +1191,11 @@ impl Controller {
             let now = now_ms();
             let usb_onl = self.read_usb_online_opt();
             if let Some(b) = self.fetch_valid_batt() {
-                let (onl, ct, vbus) = (b.wired_online, b.charge_type, b.wired_vbus_mv);
                 latest_batt = Some(b);
-                if timer_reset_poll_should_break(usb_onl, onl, &mut offline_hits) {
+                if timer_reset_poll_should_break(usb_onl, b.wired_online, &mut offline_hits) {
                     break;
                 }
-                if b.vooc_online_keep == Some(true) {
-                    saw_online_keep_true = true;
-                }
-                if onl == 1 && vbus < 6000 {
-                    low_vbus_since.get_or_insert(now);
-                } else {
-                    low_vbus_since = None;
-                }
-                let low_vbus_elapsed_ms = low_vbus_since.map_or(0, |t0| now.saturating_sub(t0));
-                if onl == 1
-                    && svooc_tr_exit_ready(
-                        ct,
-                        vbus,
-                        b.vooc_started,
-                        b.vooc_charging,
-                        b.vooc_online_keep,
-                        saw_online_keep_true,
-                        low_vbus_elapsed_ms,
-                        fallback_ms,
-                    )
-                {
+                if tracker.step(&b, now) {
                     exit_ok = true;
                     break;
                 }
@@ -1351,7 +1275,7 @@ impl Controller {
             == ProtoDisableMode::StockOnlySkip
         {
             log_line("TIMER_RESET SKIP VOOC_DISABLE missing (StockOnlySkip)");
-            self.engine.latch_tr_unavailable();
+            self.engine.latch_tr_unavailable(tr_proto);
             return;
         }
 

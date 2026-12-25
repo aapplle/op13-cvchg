@@ -1438,13 +1438,37 @@ pub fn parse_votable_status_line(raw: &str) -> VotableStatusLine<'_> {
     }
 }
 
-pub fn read_adapter_imax(env: &SysEnv) -> i64 {
-    read_votable_client_val(env, "UFCS_CURR", "ADAPTER_IMAX_VOTER")
+/// Single-pass parser extracting `(ADAPTER_IMAX_VOTER, BASE_MAX_VOTER)` (`en=1 && v > 0`)
+/// from a `UFCS_CURR/status` snapshot.
+pub fn parse_ufcs_cap_voters(content: &str) -> (i64, i64) {
+    let mut adapter_imax = 0;
+    let mut ufcs_base_max = 0;
+    for line in content.lines() {
+        if let VotableStatusLine::Vote {
+            client,
+            enabled,
+            val,
+        } = parse_votable_status_line(line)
+        {
+            if enabled && val > 0 {
+                if client == "ADAPTER_IMAX_VOTER" {
+                    adapter_imax = val;
+                } else if client == "BASE_MAX_VOTER" {
+                    ufcs_base_max = val;
+                }
+            }
+        }
+    }
+    (adapter_imax, ufcs_base_max)
 }
 
-/// Read pure UFCS PDO max current from `UFCS_CURR/status` (`BASE_MAX_VOTER`, `en=1 && v > 0`).
-pub fn read_ufcs_base_max(env: &SysEnv) -> i64 {
-    read_votable_client_val(env, "UFCS_CURR", "BASE_MAX_VOTER")
+/// Read `(ADAPTER_IMAX_VOTER, BASE_MAX_VOTER)` from `UFCS_CURR/status` in a single file read.
+pub fn read_ufcs_cap_voters(env: &SysEnv) -> (i64, i64) {
+    let path = env.vot_dir.join("UFCS_CURR").join("status");
+    match read_full(&path) {
+        Some(content) => parse_ufcs_cap_voters(&content),
+        None => (0, 0),
+    }
 }
 
 /// Read an enabled positive voter value (`en=1 v>0`) for a specific client under `<vot_dir>/<node>/status`.
