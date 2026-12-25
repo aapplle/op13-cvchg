@@ -44,7 +44,7 @@ use crate::sys::{
     SysEnvOverrides, CONTROL_VOT_NODES, EXPECTED_KO_ABI, PROTO_DISABLE_NODES, VOT_NODES,
 };
 use crate::units::{BusMa, CellMa, CellMv, CellSeries, Temp01C};
-use crate::webui::{dispatch_webui, read_ht_active_fast, validate_csv_name};
+use crate::webui::{classify_idle_phase, dispatch_webui, read_ht_active_fast, validate_csv_name};
 use std::collections::HashMap;
 use std::fs;
 
@@ -1998,6 +1998,7 @@ fn test_op13_pjz110_snapshot_zero_regression() {
         "BATT_RM=3800\n",
         "BATT_FCC=5900\n",
         "BATT_SOH=98\n",
+        "BATT_CYCLE=\n",
         "ADAPTER_POWER=100000\n",
         "DYN_CAP=9100\n",
         "DYN_CEILING=\n",
@@ -8454,5 +8455,62 @@ fn test_tr_throttle_tracker_suppresses_temp_switch_dip_and_rising_ramp() {
     assert!(!trk.step(mk(506_000, true, true, 4500)));
     assert!(!trk.step(mk(507_000, true, true, 4500)));
     assert_eq!(trk.hits, 0);
+}
+
+#[test]
+fn test_batt_cycle_export_and_waiting_hv_phase_label() {
+    let (base, env) = make_temp_env("batt_cycle_waiting_hv");
+
+    // 1. battery_log chg_cycle parsing (including 0 cycles vs missing column)
+    fs::write(
+        &env.head_file,
+        ",batt_temp,shell_temp,vbat_mv,ibat_ma,batt_soc,ui_soc,wired_online,charge_type,wired_vbus_mv,chg_cycle,batt_rm,batt_fcc,batt_soh\n",
+    )
+    .unwrap();
+    fs::write(
+        &env.content_file,
+        ",380,380,4340,300,90,90,0,0,14,685,4390,4830,90\n",
+    )
+    .unwrap();
+    let blog = read_battery_log(&env).expect("battery_log with chg_cycle");
+    assert_eq!(blog.chg_cycle, Some(685));
+    let (rc1, st1) = dispatch_webui(&env, &["status".into()]);
+    assert_eq!(rc1, 0);
+    assert!(st1.contains("BATT_CYCLE=685\n"), "{}", st1);
+    let recon1 = run_recon(&env);
+    assert!(recon1.contains("blog_cycle=685\n"), "{}", recon1);
+
+    // 2. Fallback to ps_batt_dir/cycle_count when battery_log omits chg_cycle
+    fs::write(
+        &env.head_file,
+        ",batt_temp,shell_temp,vbat_mv,ibat_ma,batt_soc,ui_soc,wired_online,charge_type,wired_vbus_mv,batt_rm,batt_fcc,batt_soh\n",
+    )
+    .unwrap();
+    fs::write(
+        &env.content_file,
+        ",380,380,4340,300,90,90,0,0,14,4390,4830,90\n",
+    )
+    .unwrap();
+    fs::create_dir_all(&env.ps_batt_dir).unwrap();
+    fs::write(env.ps_batt_dir.join("cycle_count"), "412\n").unwrap();
+    let blog_no_col = read_battery_log(&env).expect("battery_log without chg_cycle");
+    assert_eq!(blog_no_col.chg_cycle, None);
+    let (rc2, st2) = dispatch_webui(&env, &["status".into()]);
+    assert_eq!(rc2, 0);
+    assert!(st2.contains("BATT_CYCLE=412\n"), "{}", st2);
+    let recon2 = run_recon(&env);
+    assert!(recon2.contains("ps_battery_cycle_count=412\n"), "{}", recon2);
+    assert!(recon2.contains("blog_cycle=NA\n"), "{}", recon2);
+
+    // 3. Issue #10 PLK110 5V UFCS trickle phase classification (waiting_hv vs idle)
+    assert_eq!(classify_idle_phase(1, 15, 5189), "waiting_hv");
+    assert_eq!(classify_idle_phase(1, 8, 5050), "waiting_hv");
+    assert_eq!(classify_idle_phase(1, 14, 5200), "waiting_hv");
+    assert_eq!(classify_idle_phase(1, 15, 9200), "idle");
+    assert_eq!(classify_idle_phase(1, 8, 8600), "idle");
+    assert_eq!(classify_idle_phase(0, 15, 5189), "idle");
+    assert_eq!(classify_idle_phase(1, 4, 5189), "idle");
+
+    let _ = fs::remove_dir_all(base);
 }
 

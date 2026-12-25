@@ -268,6 +268,7 @@ pub fn cmd_status(env: &SysEnv) -> String {
         batt_rm,
         batt_fcc,
         batt_soh,
+        batt_cycle,
     ) = match &batt_opt {
         Some(b) => (
             b.vbat_mv,
@@ -282,9 +283,17 @@ pub fn cmd_status(env: &SysEnv) -> String {
             b.batt_rm,
             b.batt_fcc,
             b.batt_soh,
+            b.chg_cycle,
         ),
-        None => (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0),
+        None => (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, None),
     };
+    let batt_cycle_str = batt_cycle
+        .or_else(|| {
+            read_trimmed(&env.ps_batt_dir.join("cycle_count"))
+                .and_then(|s| parse_i64_strict(&s))
+                .filter(|&v| v >= 0)
+        })
+        .map_or_else(String::new, |v| v.to_string());
 
     let adp_pw = read_num_val(&env.adp_file);
     let cpa_pw = read_num_val(&env.cpa_file);
@@ -491,7 +500,7 @@ pub fn cmd_status(env: &SysEnv) -> String {
                         "bypass".into()
                     } else if proto_managed {
                         if dyn_cap > 0 {
-                            "idle".into()
+                            classify_idle_phase(online, chgtype, vbus_mv).into()
                         } else {
                             "no_cap".into()
                         }
@@ -652,6 +661,7 @@ pub fn cmd_status(env: &SysEnv) -> String {
     out.push_str(&format!("BATT_RM={}\n", batt_rm));
     out.push_str(&format!("BATT_FCC={}\n", batt_fcc));
     out.push_str(&format!("BATT_SOH={}\n", batt_soh));
+    out.push_str(&format!("BATT_CYCLE={}\n", batt_cycle_str));
     out.push_str(&format!("ADAPTER_POWER={}\n", adp_pw));
     out.push_str(&format!("DYN_CAP={}\n", dyn_cap));
     out.push_str(&format!("DYN_CEILING={}\n", dyn_ceil));
@@ -725,6 +735,20 @@ pub fn cmd_status(env: &SysEnv) -> String {
     out.push_str(&format!("CAPS_SHELL_INJECT={}\n", sh_inj_ok));
     out.push_str(&format!("CAPS_PLC_BUCK={}\n", plc_buck_ok));
     out
+}
+
+/// Distinguish active 5V OEM trickle (e.g. high-SOC/cold UFCS where OEM declined HV CP)
+/// from generic `idle` so WebUI never misleads users with "待机" while charging on 5V.
+pub(crate) fn classify_idle_phase(online: i64, chgtype: i64, vbus_mv: i64) -> &'static str {
+    let waiting_hv = online == 1
+        && vbus_mv > 0
+        && crate::control::FastProto::from_chgtype(chgtype)
+            .is_some_and(|p| vbus_mv <= p.high_v_mv());
+    if waiting_hv {
+        "waiting_hv"
+    } else {
+        "idle"
+    }
 }
 
 fn emit_nodes_body(env: &SysEnv) -> String {

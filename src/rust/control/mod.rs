@@ -52,14 +52,14 @@ pub use pid::{
     HIGH_R_COARSE_CAP_MA, HIGH_SOC_GENTLE_COARSE_CAP_MA, LOW_TEMP_HOLD_01C, LOW_TEMP_RESUME_01C,
     WIDE_R_MIN_DI_MA, WIDE_R_MOHM_THRESH,
 };
-pub use proto::CurrentActuator;
+pub use proto::{CurrentActuator, FastProto};
 #[cfg(test)]
 pub use proto::{
-    compute_pps_envelope, FastProto, PpsEnvContext, PpsEnvInput, PpsVbusFloorGuard,
-    TimerResetStrategy, PPS_FLOOR_RELIEF_OFFSET_CELL_MA, PPS_HOLD_MAX_MS,
-    PPS_KERNEL_DEADBAND_CELL_MA, PPS_PRE_WARN_HIGH_R_MARGIN_MV, PPS_PRE_WARN_MARGIN_MV,
-    PPS_RAMP_SETTLE_MS, PPS_STOP_BRAKE_CELL_MA, PPS_VBUS_FLOOR_DROP_RESET_MV,
-    PPS_VBUS_FLOOR_HOLD_MS, PPS_VBUS_FLOOR_MARGIN_MV,
+    compute_pps_envelope, PpsEnvContext, PpsEnvInput, PpsVbusFloorGuard, TimerResetStrategy,
+    PPS_FLOOR_RELIEF_OFFSET_CELL_MA, PPS_HOLD_MAX_MS, PPS_KERNEL_DEADBAND_CELL_MA,
+    PPS_PRE_WARN_HIGH_R_MARGIN_MV, PPS_PRE_WARN_MARGIN_MV, PPS_RAMP_SETTLE_MS,
+    PPS_STOP_BRAKE_CELL_MA, PPS_VBUS_FLOOR_DROP_RESET_MV, PPS_VBUS_FLOOR_HOLD_MS,
+    PPS_VBUS_FLOOR_MARGIN_MV,
 };
 use proto::TimerResetStrategy as TrStrategy;
 #[cfg(test)]

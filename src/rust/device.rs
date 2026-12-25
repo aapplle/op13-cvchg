@@ -1330,6 +1330,7 @@ pub fn run_recon(env: &SysEnv) -> String {
         "voltage_max",
         "constant_charge_voltage_max",
         "charge_full_design",
+        "cycle_count",
         "voltage_now",
         "current_now",
     ] {
@@ -1337,9 +1338,12 @@ pub fn run_recon(env: &SysEnv) -> String {
         out.push_str(&format!("ps_battery_{}={}\n", f, val));
     }
     if let Some(b) = read_battery_log(env) {
+        let cyc = b
+            .chg_cycle
+            .map_or_else(|| "NA".to_string(), |v| v.to_string());
         out.push_str(&format!(
-            "blog_fv_mv={} blog_vbat_mv={} blog_ibat_ma={} blog_temp={} blog_soc={} blog_type={}\n",
-            b.fv_mv, b.vbat_mv, b.ibat_ma, b.batt_temp, b.ui_soc, b.charge_type
+            "blog_fv_mv={} blog_vbat_mv={} blog_ibat_ma={} blog_temp={} blog_soc={} blog_type={} blog_cycle={}\n",
+            b.fv_mv, b.vbat_mv, b.ibat_ma, b.batt_temp, b.ui_soc, b.charge_type, cyc
         ));
     } else {
         out.push_str("blog=unavailable\n");

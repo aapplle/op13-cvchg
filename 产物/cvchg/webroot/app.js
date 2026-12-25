@@ -72,6 +72,7 @@
     failsafe:     { text: "FAILSAFE 锁存", cls: "danger" },
     failsafe_latched: { text: "过压熔断 (原厂)", cls: "danger" },
     stopped:      { text: "服务已停用", cls: "offline" },
+    waiting_hv:   { text: "5V 原厂涓流 (未升压)", cls: "offline" },
     idle:         { text: "待机", cls: "offline" }
   };
 
