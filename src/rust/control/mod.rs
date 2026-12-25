@@ -77,8 +77,9 @@ pub use thresholds::{
     eval_timer_reset_throttle, ibat_to_ibus_ma, need_ladder_hook, parse_kernel_safety_votes,
     parse_tfg_stat, read_kernel_safety, should_conservative_engage, timer_reset_floor,
     timer_reset_peak_drop_req, EffThresholds, FullTermOutcome, FullTermSample, FullTermTracker,
-    KernelSafetyShadowTracker, SustainedPeakTracker, PPS_SAFE_CLAMP_NO_LADDER_MV,
-    SUSTAINED_PEAK_WINDOW_MS, UFCS_PR_FULL_TABLE_MIN_TEMP_01C,
+    KernelSafetyShadowTracker, SustainedPeakTracker, TrThrottleObs, TrThrottleTracker,
+    PPS_SAFE_CLAMP_NO_LADDER_MV, SUSTAINED_PEAK_WINDOW_MS, TR_DIP_RECOVERY_GRACE_MS,
+    TR_RECOVERY_RISE_MA, UFCS_PR_FULL_TABLE_MIN_TEMP_01C,
 };
 
 use proto::FastProto as ActiveProto;

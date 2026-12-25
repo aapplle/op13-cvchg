@@ -16,9 +16,9 @@ use crate::control::proto::{compute_pps_envelope, FastProto, PpsEnvContext, PpsE
 use crate::control::thermal::{TfgGuardState, ThermalInput, ThermalState};
 use crate::control::thresholds::{
     compute_eff_thresholds_full, desired_ladder_mode, effective_temp_bounds_with_svooc,
-    eval_timer_reset_throttle, should_conservative_engage, timer_reset_floor, EffThresholds,
-    FullTermOutcome, FullTermSample, FullTermTracker, KernelSafetyParseResult,
-    KernelSafetyShadowTracker, LadderMode, SustainedPeakTracker, SvoocStat, TempBounds, TfgStat,
+    should_conservative_engage, timer_reset_floor, EffThresholds, FullTermOutcome, FullTermSample,
+    FullTermTracker, KernelSafetyParseResult, KernelSafetyShadowTracker, LadderMode,
+    SustainedPeakTracker, SvoocStat, TempBounds, TfgStat, TrThrottleObs, TrThrottleTracker,
     TrVerify, TrVerifyOutcome, WarmStat,
 };
 use crate::device::{DevicePolicy, PlatformCaps};
@@ -366,7 +366,7 @@ pub struct ActiveSession {
     pub peak_tracker: SustainedPeakTracker,
     pub safety_shadow: KernelSafetyShadowTracker,
     pub saw_high_v: bool,
-    pub throttle_hits: i64,
+    pub tr_throttle: TrThrottleTracker,
     pub renegotiate_until_ms: u64,
     pub drop_lo_since_ms: u64,
     pub gate_log_ms: u64,
@@ -401,7 +401,7 @@ impl ActiveSession {
             peak_tracker: SustainedPeakTracker::default(),
             safety_shadow: KernelSafetyShadowTracker::default(),
             saw_high_v: false,
-            throttle_hits: 0,
+            tr_throttle: TrThrottleTracker::default(),
             renegotiate_until_ms: 0,
             drop_lo_since_ms: 0,
             gate_log_ms: 0,
@@ -1528,7 +1528,7 @@ impl ControlEngine {
             a.last_timer_reset_ms = post_now_ms;
             a.last_written = BusMa(-1);
             a.peak_tracker.reset();
-            a.throttle_hits = 0;
+            a.tr_throttle.reset();
             a.gauge.resync_baseline_sample(vbat, ibat, series, v_high, post_now_ms);
             a.pid.reset_after_timer_reset(&eff, vbat, post_now_ms);
             a.target = post_timer_reset_target(a.target, post_ibus, dis, ramp, eff_cap, a.ceiling);
@@ -2355,23 +2355,22 @@ impl ControlEngine {
                 && self.session.timer_reset_count < self.cfg.timer_reset_max
                 && self.batt.batt_temp < tb.engage_max.0 - 20
                 && (self.session.thermal.drop_ms == 0 || now.saturating_sub(self.session.thermal.drop_ms) >= 30_000);
-            if tr_ok {
-                let elapsed = now.saturating_sub(a.last_timer_reset_ms);
-                let min_ms = ((self.cfg.timer_reset_interval as u64) * 850).max(30_000);
-                if elapsed >= 10_800_000 {
-                    tr = Some("timeout180m");
-                } else if elapsed >= min_ms
-                    && eval_timer_reset_throttle(BusMa(eff_cap), a.target, a.ceiling, a.peak_tracker.peak_ibus, ibat_ibus)
-                {
-                    a.throttle_hits += 1;
-                    if a.throttle_hits >= 3 {
-                        tr = Some("adapter_throttle");
-                    }
-                } else {
-                    a.throttle_hits = 0;
-                }
-            } else {
-                a.throttle_hits = 0;
+            let elapsed = now.saturating_sub(a.last_timer_reset_ms);
+            let min_ms = ((self.cfg.timer_reset_interval as u64) * 850).max(30_000);
+            if tr_ok && elapsed >= 10_800_000 {
+                tr = Some("timeout180m");
+            } else if a.tr_throttle.step(TrThrottleObs {
+                now_ms: now,
+                eligible: tr_ok && elapsed >= min_ms,
+                v_high,
+                discharging: self.batt.discharging,
+                cap: BusMa(eff_cap),
+                target: a.target,
+                ceiling: a.ceiling,
+                peak_ibus: a.peak_tracker.peak_ibus,
+                cur_ibus: ibat_ibus,
+            }) {
+                tr = Some("adapter_throttle");
             }
             if v_high {
                 a.saw_high_v = true;

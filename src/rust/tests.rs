@@ -16,13 +16,13 @@ use crate::control::{
     FastProto, FullTermOutcome, FullTermSample, FullTermTracker, GaugeTracker,
     KernelSafetyShadowTracker, LadderMode, PidState, PpsEnvContext, PpsEnvInput, RegInput,
     StageACandidate, StageBVotes, SustainedPeakTracker, ThermalInput, ThermalState, TickObs,
-    TwoStageArbiter, VoteSource, COOL_TEMP_MAX_01C, FAILSAFE_MAX_TRIPS, HARD_RED_LOCK_EPISODES,
-    HARD_RED_REPEAT_WINDOW_MS, HIGH_R_COARSE_CAP_MA, HIGH_SOC_GENTLE_COARSE_CAP_MA,
-    LOW_TEMP_HOLD_01C, LOW_TEMP_RESUME_01C, PPS_HOLD_MAX_MS, PPS_PRE_WARN_HIGH_R_MARGIN_MV,
-    PPS_PRE_WARN_MARGIN_MV, PPS_RAMP_SETTLE_MS, PPS_SAFE_CLAMP_NO_LADDER_MV, SHELL_GATE_OFF_01C,
-    SHELL_GATE_ON_01C, SHELL_GATE_SVOOC_OFF_01C, SHELL_GATE_SVOOC_ON_01C,
-    SUSTAINED_PEAK_WINDOW_MS, UFCS_PR_FULL_TABLE_MIN_TEMP_01C, WIDE_R_MIN_DI_MA,
-    WIDE_R_MOHM_THRESH,
+    TrThrottleObs, TrThrottleTracker, TwoStageArbiter, VoteSource, COOL_TEMP_MAX_01C,
+    FAILSAFE_MAX_TRIPS, HARD_RED_LOCK_EPISODES, HARD_RED_REPEAT_WINDOW_MS, HIGH_R_COARSE_CAP_MA,
+    HIGH_SOC_GENTLE_COARSE_CAP_MA, LOW_TEMP_HOLD_01C, LOW_TEMP_RESUME_01C, PPS_HOLD_MAX_MS,
+    PPS_PRE_WARN_HIGH_R_MARGIN_MV, PPS_PRE_WARN_MARGIN_MV, PPS_RAMP_SETTLE_MS,
+    PPS_SAFE_CLAMP_NO_LADDER_MV, SHELL_GATE_OFF_01C, SHELL_GATE_ON_01C, SHELL_GATE_SVOOC_OFF_01C,
+    SHELL_GATE_SVOOC_ON_01C, SUSTAINED_PEAK_WINDOW_MS, TR_DIP_RECOVERY_GRACE_MS,
+    TR_RECOVERY_RISE_MA, UFCS_PR_FULL_TABLE_MIN_TEMP_01C, WIDE_R_MIN_DI_MA, WIDE_R_MOHM_THRESH,
 };
 use crate::device::{
     check_platform_support, detect_ufcs_pr, find_elf64_defined_symbols, lookup_profile,
@@ -8391,5 +8391,68 @@ fn test_ufcs_pr_dt_probe_ladder_mode_and_reconciler() {
 
     let _ = fs::remove_dir_all(base_neg);
     let _ = fs::remove_dir_all(base_pos);
+}
+
+#[test]
+fn test_tr_throttle_tracker_suppresses_temp_switch_dip_and_rising_ramp() {
+    let mk = |now_ms: u64, eligible: bool, v_high: bool, cur_ibus: i64| TrThrottleObs {
+        now_ms,
+        eligible,
+        v_high,
+        discharging: false,
+        cap: BusMa(9100),
+        target: BusMa(9100),
+        ceiling: BusMa(9100),
+        peak_ibus: BusMa(7900),
+        cur_ibus: BusMa(cur_ibus),
+    };
+
+    // 1. Reproduce Issue #9 PMS110 11:27:02 (25°C temp-range switch dip -> recovery ramp):
+    //    7500 -> 0 -> 1419 -> 3885 -> 3870 -> 4954 -> 6500 -> 7500 must NOT false-trigger TR.
+    let mut trk = TrThrottleTracker::default();
+    assert!(!trk.step(mk(200_000, true, true, 7500)));
+    assert!(!trk.step(mk(201_000, true, true, 0))); // dip arms 15s grace
+    assert!(!trk.step(mk(205_000, true, true, 1419))); // still <2000 extends grace to 220_000
+    assert!(!trk.step(mk(208_000, true, true, 3885)));
+    assert!(!trk.step(mk(209_000, true, true, 3870)));
+    assert!(!trk.step(mk(210_000, true, true, 4954)));
+    assert_eq!(trk.hits, 0, "post-dip recovery ramp inside 15s grace must not accumulate TR hits");
+
+    // 2. Once 15s grace expires, the upward step 4954 -> 5900 still resets hits (rising);
+    //    then 3 settled ticks at the 5900mA throttled plateau trigger TR cleanly.
+    assert!(!trk.step(mk(220_000, true, true, 5900)));
+    assert_eq!(trk.hits, 0, "rising step 4954 -> 5900 resets throttle hits");
+    assert!(!trk.step(mk(221_000, true, true, 5900)));
+    assert_eq!(trk.hits, 1);
+    assert!(!trk.step(mk(222_000, true, true, 5900)));
+    assert_eq!(trk.hits, 2);
+    assert!(trk.step(mk(223_000, true, true, 5900)));
+    assert_eq!(trk.hits, 3);
+
+    // 3. Outside dip grace, active upward ramp (+150mA/tick) still resets throttle hits.
+    trk.reset();
+    assert!(!trk.step(mk(300_000, true, true, 7500)));
+    assert!(!trk.step(mk(301_000, true, true, 5000)));
+    assert_eq!(trk.hits, 1);
+    assert!(!trk.step(mk(302_000, true, true, 5000)));
+    assert_eq!(trk.hits, 2);
+    assert!(!trk.step(mk(303_000, true, true, 5000 + TR_RECOVERY_RISE_MA)));
+    assert_eq!(trk.hits, 0, "active upward recovery rise must reset throttle hits");
+
+    // 4. Genuine 3-tick steady adapter throttle without dip triggers immediately (zero added delay).
+    trk.reset();
+    assert!(!trk.step(mk(400_000, true, true, 7500)));
+    assert!(!trk.step(mk(401_000, true, true, 5900)));
+    assert!(!trk.step(mk(402_000, true, true, 5900)));
+    assert!(trk.step(mk(403_000, true, true, 5900)));
+
+    // 5. Dip observed while eligible=false (just before min_ms) still protects ticks right after min_ms.
+    trk.reset();
+    assert!(!trk.step(mk(500_000, false, false, 3000))); // !v_high dip
+    assert_eq!(trk.dip_until_ms, 500_000 + TR_DIP_RECOVERY_GRACE_MS);
+    assert!(!trk.step(mk(505_000, true, true, 4500)));
+    assert!(!trk.step(mk(506_000, true, true, 4500)));
+    assert!(!trk.step(mk(507_000, true, true, 4500)));
+    assert_eq!(trk.hits, 0);
 }
 
