@@ -423,6 +423,35 @@ fn median_r(buf: &VecDeque<(i64, i64)>) -> (Option<i64>, usize, i64) {
     (Some(med), vals.len(), last_iin)
 }
 
+fn normalize_pps_pdo_active(raw: &str) -> String {
+    let mut entry = sanitize_val(raw, 120);
+    if entry.contains("voltage[")
+        && entry.contains(", max current[")
+        && !entry.contains("], max current[")
+    {
+        entry = entry.replace(", max current[", "], max current[");
+    }
+    if entry.contains("max current[") && !entry.ends_with(']') {
+        entry.push(']');
+    }
+    entry
+}
+
+/// Normalize Oplus `battery/ppschg_power` (which reports integer Watts like `55` or `100`
+/// on ColorOS 15-17, while some platforms/tests may report mW) into a mW string.
+pub(crate) fn normalize_pps_power_mw(raw: &str) -> String {
+    let Some(v) = parse_i64_strict(raw.trim()) else {
+        return String::new();
+    };
+    if (1..=500).contains(&v) {
+        (v * 1000).to_string()
+    } else if (501..=500_000).contains(&v) {
+        v.to_string()
+    } else {
+        String::new()
+    }
+}
+
 fn parse_pps_adapter_info_list(stat: &str) -> Vec<String> {
     let Some(idx) = stat.find("pps_adapter_info:") else {
         return Vec::new();
@@ -637,11 +666,7 @@ pub fn parse_dmesg_adv_info(raw_dmesg: &str, plug_ktime_s: Option<f64>) -> AdvSe
 
         if body.contains("oplus_pps_switch_check_work") && body.contains("pdo[") {
             if let Some(idx) = body.find("pdo[") {
-                let mut entry = sanitize_val(&body[idx..], 120);
-                if entry.contains("max current[") && !entry.ends_with(']') {
-                    entry.push(']');
-                }
-                info.pps_pdo_active = entry;
+                info.pps_pdo_active = normalize_pps_pdo_active(&body[idx..]);
                 info.captured = true;
             }
             continue;
@@ -1145,46 +1170,93 @@ pub fn cmd_adv_info(env: &SysEnv, refresh: bool) -> String {
     };
 
     let batt = read_battery_log(env);
+    let ct = batt.as_ref().map_or(0, |b| b.charge_type);
+    let is_ufcs_live = online && (ct == 15 || (ct == 0 && session.adapter_t.starts_with("ufcs")));
+    let is_pps_live = online && (ct == 8 || (ct == 0 && session.adapter_t == "pps"));
+    let is_vooc_live =
+        online && (matches!(ct, 13 | 14) || (ct == 0 && session.adapter_t.contains("vooc")));
+
     let common_dir = env.adp_file.parent().unwrap_or_else(|| Path::new("/"));
-    let wired_dir = common_dir
+    let oplus_root = common_dir
         .parent()
-        .map(|p| p.join("wired"))
-        .unwrap_or_else(|| Path::new("/sys/devices/virtual/oplus_chg/wired").to_path_buf());
+        .unwrap_or_else(|| Path::new("/sys/devices/virtual/oplus_chg"));
+    let usb_dir = oplus_root.join("usb");
+    let wired_dir = oplus_root.join("wired");
+    let ps_usb_dir = env
+        .usb_online_file
+        .parent()
+        .unwrap_or_else(|| Path::new("/sys/class/power_supply/usb"));
     let usb_real_type = read_first_existing_trimmed(&[
+        &usb_dir.join("usb_real_type"),
         &wired_dir.join("usb_real_type"),
         &common_dir.join("real_type"),
     ])
     .unwrap_or_default();
     let proto_type = read_trimmed(&common_dir.join("protocol_type")).unwrap_or_default();
-    let fast_chg_type = read_trimmed(&common_dir.join("fast_chg_type")).unwrap_or_default();
+    let fast_chg_type = read_first_existing_trimmed(&[
+        &usb_dir.join("fast_chg_type"),
+        &ps_usb_dir.join("fast_chg_type"),
+        &common_dir.join("fast_chg_type"),
+    ])
+    .unwrap_or_default();
     let cc_orient = read_first_existing_trimmed(&[
+        &usb_dir.join("typec_cc_orientation"),
         &common_dir.join("typec_cc_orientation"),
         &wired_dir.join("typec_cc_orientation"),
     ])
     .unwrap_or_default();
     let typec_compliant = read_first_existing_trimmed(&[
+        &usb_dir.join("usb_typec_compliant"),
         &wired_dir.join("usb_typec_compliant"),
         &common_dir.join("usb_typec_compliant"),
     ])
     .unwrap_or_default();
     let adp_pw = read_trimmed(&env.adp_file).unwrap_or_default();
     let cpa_pw = read_trimmed(&env.cpa_file).unwrap_or_default();
-    let pps_pw = read_trimmed(&common_dir.join("ppschg_power")).unwrap_or_default();
+    let ppschg_ing = read_first_existing_trimmed(&[
+        &env.batt_dir.join("ppschg_ing"),
+        &oplus_root.join("battery").join("ppschg_ing"),
+    ])
+    .and_then(|s| parse_i64_strict(&s));
+    let pps_pw = if (is_pps_live || is_ufcs_live) && ppschg_ing != Some(0) {
+        read_first_existing_trimmed(&[
+            &env.batt_dir.join("ppschg_power"),
+            &oplus_root.join("battery").join("ppschg_power"),
+            &common_dir.join("ppschg_power"),
+        ])
+        .map(|raw| normalize_pps_power_mw(&raw))
+        .unwrap_or_default()
+    } else {
+        String::new()
+    };
     let dev_pw = read_trimmed(&common_dir.join("device_power")).unwrap_or_default();
     let batt_res = read_trimmed(&env.ps_batt_dir.join("resistance")).unwrap_or_default();
 
-    let ufcs_votes = extract_voters_from_status(
-        env,
-        "UFCS_CURR",
-        &[
-            "MAX_VOTER",
-            "BASE_MAX_VOTER",
-            "ADAPTER_IMAX_VOTER",
-            "CABLE_MAX_VOTER",
-        ],
-    );
-    let pps_votes =
-        extract_voters_from_status(env, "PPS_CURR", &["MAX_VOTER", "CABLE_MAX_VOTER"]);
+    // Only export voters for the currently active fast-charge protocol so stale kernel votes
+    // from a prior charger (e.g. UFCS BASE_MAX_VOTER=3000) never pollute PPS/SVOOC/PD sessions.
+    let ufcs_votes = if is_ufcs_live {
+        extract_voters_from_status(
+            env,
+            "UFCS_CURR",
+            &[
+                "MAX_VOTER",
+                "BASE_MAX_VOTER",
+                "ADAPTER_IMAX_VOTER",
+                "CABLE_MAX_VOTER",
+            ],
+        )
+    } else {
+        Vec::new()
+    };
+    let pps_votes = if is_pps_live {
+        extract_voters_from_status(
+            env,
+            "PPS_CURR",
+            &["MAX_VOTER", "BASE_MAX_VOTER", "CABLE_MAX_VOTER"],
+        )
+    } else {
+        Vec::new()
+    };
 
     let mut out = String::with_capacity(1024);
     out.push_str("RESULT=ok\n");
@@ -1193,16 +1265,20 @@ pub fn cmd_adv_info(env: &SysEnv, refresh: bool) -> String {
         out.push_str(&format!("CHARGE_TYPE={}\n", b.charge_type));
         out.push_str(&format!("VBUS_MV={}\n", b.wired_vbus_mv));
         out.push_str(&format!("IBAT_RAW_MA={}\n", b.ibat_raw));
-        out.push_str(&format!(
-            "BLOG_VOOC_SID={}\n",
-            b.vooc_sid
-                .map_or_else(String::new, |v| format!("0x{:x}", v))
-        ));
-        out.push_str(&format!(
-            "BLOG_ADAPTER_ID={}\n",
-            b.adapter_id
-                .map_or_else(String::new, |v| format!("0x{:x}", v))
-        ));
+        // `battery_log` `vooc_sid` / `adapter_id` are VOOC-exclusive columns that retain stale
+        // values after switching to PPS/UFCS/PD or unplugging; only emit them on live VOOC/SVOOC.
+        let (blog_vooc_sid, blog_adapter_id) = if is_vooc_live {
+            (
+                b.vooc_sid
+                    .map_or_else(String::new, |v| format!("0x{:x}", v)),
+                b.adapter_id
+                    .map_or_else(String::new, |v| format!("0x{:x}", v)),
+            )
+        } else {
+            (String::new(), String::new())
+        };
+        out.push_str(&format!("BLOG_VOOC_SID={}\n", blog_vooc_sid));
+        out.push_str(&format!("BLOG_ADAPTER_ID={}\n", blog_adapter_id));
     } else {
         out.push_str("CHARGE_TYPE=0\nVBUS_MV=0\nIBAT_RAW_MA=0\nBLOG_VOOC_SID=\nBLOG_ADAPTER_ID=\n");
     }

@@ -9910,7 +9910,7 @@ fn test_adv_info_real_4proto_parse_session_isolation_and_webui() {
     assert_eq!(s2.pd_source_caps.len(), 1);
     assert_eq!(s2.mos_r_mohm, Some(136));
 
-    // 3. Third session (55W PPS)
+    // 3. Third session (55W PPS): missing `]` after `voltage[...` in OEM dmesg is normalized
     let s3_raw: String = log_4proto
         .lines()
         .take(26)
@@ -9918,7 +9918,7 @@ fn test_adv_info_real_4proto_parse_session_isolation_and_webui() {
         .collect();
     let s3 = parse_dmesg_adv_info(&s3_raw, Some(10330.0));
     assert_eq!(s3.adapter_t, "pps");
-    assert_eq!(s3.pps_pdo_active, "pdo[5]: voltage[5000-20000mV, max current[5000mA]");
+    assert_eq!(s3.pps_pdo_active, "pdo[5]: voltage[5000-20000mV], max current[5000mA]");
     assert_eq!(s3.mos_r_mohm, None);
 
     // 4. Fourth session (100W SVOOC): stale pps_adapter_info on dcp/svooc MUST be ignored!
@@ -10178,8 +10178,88 @@ fn test_adv_info_audit_regressions_streaming_utf8_boundaries_and_tracker() {
     assert_eq!(rc_u, 0);
     assert!(out_u.contains("ONLINE=0\n"), "{}", out_u);
     assert!(out_u.contains("CAPTURED=0\n"), "{}", out_u);
+    assert!(out_u.contains("UFCS_VOTERS=\n"), "{}", out_u);
+    assert!(out_u.contains("PPS_VOTERS=\n"), "{}", out_u);
     assert!(!out_u.contains("ufcs_oplus"), "{}", out_u);
     let _ = fs::remove_dir_all(ubase);
+
+    // Real PJZ110 bug regression tests:
+    // (a) Non-VOOC (PPS/PD) must NOT leak sticky battery_log `adapter_id=105 (0x69)` or `vooc_sid`,
+    //     and must NOT mix stale `UFCS BASE_MAX_VOTER=3000` into PPS/PD/SVOOC voter output!
+    // (b) `oplus_chg/usb/{fast_chg_type,typec_cc_orientation}` & `oplus_chg/battery/ppschg_power`
+    //     (in integer Watts -> normalized to mW, gated by `ppschg_ing`) must resolve properly.
+    let (pbase, penv) = make_temp_env("adv_info_pjz110_nodes");
+    let usb_dir = pbase.join("usb");
+    fs::create_dir_all(&usb_dir).unwrap();
+    fs::write(usb_dir.join("fast_chg_type"), "5\n").unwrap();
+    fs::write(usb_dir.join("typec_cc_orientation"), "2\n").unwrap();
+    fs::write(penv.batt_dir.join("ppschg_ing"), "1\n").unwrap();
+    fs::write(penv.batt_dir.join("ppschg_power"), "55\n").unwrap();
+    fs::write(
+        penv.vot_dir.join("UFCS_CURR/status"),
+        "UFCS_CURR: MAX_VOTER: en=1 v=9100\nUFCS_CURR: BASE_MAX_VOTER: en=1 v=3000\n",
+    )
+    .unwrap();
+    fs::write(
+        penv.vot_dir.join("PPS_CURR/status"),
+        "PPS_CURR: MAX_VOTER: en=1 v=5000\nPPS_CURR: CABLE_MAX_VOTER: en=1 v=5000\n",
+    )
+    .unwrap();
+    fs::write(
+        &penv.head_file,
+        ",batt_temp,shell_temp,vbat_mv,vbat_min_mv,ibat_ma,batt_soc,ui_soc,wired_online,charge_type,wired_vbus_mv,vooc_sid,adapter_id\n",
+    )
+    .unwrap();
+    // PPS (charge_type=8) with stale SVOOC vooc_sid=0x69006413 & adapter_id=105 (0x69) in battery_log
+    fs::write(
+        &penv.content_file,
+        ",320,320,4355,4355,-878,84,88,1,8,8777,0x69006413,105\n",
+    )
+    .unwrap();
+    let (rc_pps, out_pps) = dispatch_webui(&penv, &["adv_info".into()]);
+    assert_eq!(rc_pps, 0);
+    assert!(out_pps.contains("BLOG_ADAPTER_ID=\n"), "PPS must not leak sticky SVOOC 0x69: {}", out_pps);
+    assert!(out_pps.contains("BLOG_VOOC_SID=\n"), "PPS must not leak sticky SVOOC sid: {}", out_pps);
+    assert!(out_pps.contains("FAST_CHG_TYPE=5\n"), "must read oplus_chg/usb/fast_chg_type: {}", out_pps);
+    assert!(out_pps.contains("CC_ORIENTATION=2\n"), "must read oplus_chg/usb/typec_cc_orientation: {}", out_pps);
+    assert!(out_pps.contains("LIVE_PPS_POWER_MW=55000\n"), "must normalize battery/ppschg_power W->mW: {}", out_pps);
+    assert!(out_pps.contains("UFCS_VOTERS=\n"), "PPS must not emit stale UFCS voters: {}", out_pps);
+    assert!(out_pps.contains("PPS_VOTERS=MAX_VOTER=en=1 v=5000|CABLE_MAX_VOTER=en=1 v=5000\n"), "{}", out_pps);
+
+    // SVOOC (charge_type=14): DOES emit BLOG_ADAPTER_ID=0x69 & BLOG_VOOC_SID, hides UFCS/PPS voters & ppschg_power
+    fs::write(
+        &penv.content_file,
+        ",315,315,4450,4450,-2423,83,88,1,14,9056,0x69006413,105\n",
+    )
+    .unwrap();
+    let (rc_sv, out_sv) = dispatch_webui(&penv, &["adv_info".into()]);
+    assert_eq!(rc_sv, 0);
+    assert!(out_sv.contains("BLOG_ADAPTER_ID=0x69\n"), "{}", out_sv);
+    assert!(out_sv.contains("BLOG_VOOC_SID=0x69006413\n"), "{}", out_sv);
+    assert!(out_sv.contains("LIVE_PPS_POWER_MW=\n"), "SVOOC must not bleed stale ppschg_power: {}", out_sv);
+    assert!(out_sv.contains("UFCS_VOTERS=\n"), "SVOOC must not bleed stale UFCS voters: {}", out_sv);
+    assert!(out_sv.contains("PPS_VOTERS=\n"), "SVOOC must not bleed stale PPS voters: {}", out_sv);
+
+    // PD (charge_type=6): hides sticky SVOOC 0x69, hides UFCS/PPS voters & ppschg_power
+    fs::write(
+        &penv.content_file,
+        ",324,324,4309,4309,-451,84,89,1,6,8750,0x69006413,105\n",
+    )
+    .unwrap();
+    let (rc_pd, out_pd) = dispatch_webui(&penv, &["adv_info".into()]);
+    assert_eq!(rc_pd, 0);
+    assert!(out_pd.contains("BLOG_ADAPTER_ID=\n"), "PD must not leak sticky SVOOC 0x69: {}", out_pd);
+    assert!(out_pd.contains("LIVE_PPS_POWER_MW=\n"), "PD must not bleed stale ppschg_power: {}", out_pd);
+    assert!(out_pd.contains("UFCS_VOTERS=\n"), "PD must not bleed stale UFCS voters: {}", out_pd);
+    assert!(out_pd.contains("PPS_VOTERS=\n"), "PD must not bleed stale PPS voters: {}", out_pd);
+
+    // normalize_pps_power_mw unit coverage (W -> mW, mW pass-through, 0/invalid -> empty)
+    assert_eq!(crate::adv_info::normalize_pps_power_mw("55"), "55000");
+    assert_eq!(crate::adv_info::normalize_pps_power_mw("100"), "100000");
+    assert_eq!(crate::adv_info::normalize_pps_power_mw("55000"), "55000");
+    assert_eq!(crate::adv_info::normalize_pps_power_mw("0"), "");
+    assert_eq!(crate::adv_info::normalize_pps_power_mw("-1"), "");
+    let _ = fs::remove_dir_all(pbase);
 
     // 3. P2 #9: ACTIVE_CSV rejects any value containing `/` or `\`
     let (base, env) = make_temp_env("active_csv_slash");

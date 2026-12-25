@@ -2793,41 +2793,61 @@
     setText("advSheetSub", subText);
 
     var isOnline = kv.ONLINE === "1";
+    var isVooc = kv.CHARGE_TYPE === "13" || kv.CHARGE_TYPE === "14" || kv.ADAPTER_T === "svooc" || kv.ADAPTER_T === "vooc";
+    var isUfcs = kv.CHARGE_TYPE === "15" || (kv.ADAPTER_T && kv.ADAPTER_T.indexOf("ufcs") === 0);
+    var isPps = kv.CHARGE_TYPE === "8" || kv.ADAPTER_T === "pps";
     var frag = document.createDocumentFragment();
     var pMap = PROTO_MAP[kv.CHARGE_TYPE] || ("type=" + (kv.CHARGE_TYPE || "0"));
     var protoItems = [
       ["实时协议", pMap + (kv.USB_REAL_TYPE ? " (" + kv.USB_REAL_TYPE + ")" : "")],
       ["protocol / fast", (kv.PROTOCOL_TYPE || "—") + " / " + (kv.FAST_CHG_TYPE || "—")],
       ["VBUS / IBAT", (kv.VBUS_MV || "0") + " mV / " + (kv.IBAT_RAW_MA || "0") + " mA"],
-      ["CPA / PPS 功率", fmtMwToW(kv.LIVE_CPA_POWER_MW) + " / " + fmtMwToW(kv.LIVE_PPS_POWER_MW)]
+      ["CPA / 实时协议功率", fmtMwToW(kv.LIVE_CPA_POWER_MW) + " / " + fmtMwToW(kv.LIVE_PPS_POWER_MW)]
     ];
     frag.appendChild(makeAdvSecTitle("协议与实时供电"));
     frag.appendChild(makeAdvKvGrid(protoItems));
 
-    var adpId = kv.ADAPTER_ID || (kv.BLOG_ADAPTER_ID ? (kv.BLOG_ADAPTER_ID + (isOnline ? "" : " (未插线残留)")) : "—");
-    var sid = kv.CUR_SID || (kv.BLOG_VOOC_SID ? (kv.BLOG_VOOC_SID + (isOnline ? "" : " (未插线残留)")) : "—");
+    // Only fall back to battery_log VOOC columns during a live VOOC/SVOOC session (prevents stale 0x69 bleed into PPS/PD).
+    var adpId = kv.ADAPTER_ID || ((isOnline && isVooc && kv.BLOG_ADAPTER_ID) ? kv.BLOG_ADAPTER_ID : "—");
+    var sid = kv.CUR_SID || ((isOnline && isVooc && kv.BLOG_VOOC_SID) ? kv.BLOG_VOOC_SID : "—");
     var matchTxt = kv.MATCH_POWER === "1" ? "是 (原厂匹配)" : (kv.MATCH_POWER === "0" ? "否 (非匹配/三方)" : "—");
     frag.appendChild(makeAdvSecTitle("适配器信息"));
     var livePw = num(kv.LIVE_ADAPTER_POWER_MW, 0);
     var capPw = num(kv.ADAPTER_POWER_MW, 0);
     var pwTxt = fmtMwToW(resolveAdvPowerMw(kv));
-    if (isOnline && livePw > 0 && capPw > 0 && capPw !== livePw) {
-      pwTxt += " (握手快照 " + fmtMwToW(capPw) + ")";
+    if (isOnline && livePw > 0 && capPw > livePw) {
+      pwTxt += " (握手曾报 " + fmtMwToW(capPw) + ")";
     }
     frag.appendChild(makeAdvKvGrid([
       ["生态类型 (adapter_t)", kv.ADAPTER_T || "—"],
       ["适配器 ID", adpId],
       ["VOOC / CPA SID", sid],
-      ["额定功率 / 匹配", pwTxt + " · " + matchTxt]
+      ["协商功率 / 匹配", pwTxt + " · " + matchTxt]
     ]));
 
     var emarkMax = (num(kv.EMARK_CURR_MAX_MA, 0) > 0 || num(kv.EMARK_VOL_MAX_MV, 0) > 0)
       ? ((num(kv.EMARK_CURR_MAX_MA, 0) / 1000).toFixed(2).replace(/\.?0+$/, "") + "A / " + (num(kv.EMARK_VOL_MAX_MV, 0) / 1000).toFixed(1).replace(/\.0$/, "") + "V")
       : "—";
-    var ccTxt = kv.CC_ORIENTATION === "1" ? "CC1" : (kv.CC_ORIENTATION === "2" ? "CC2" : (kv.CC_ORIENTATION || "—"));
-    var ufcsVoters = splitPipe(kv.UFCS_VOTERS);
-    var ppsVoters = splitPipe(kv.PPS_VOTERS);
-    var voterLines = ufcsVoters.map(function (x) { return "UFCS " + x; }).concat(ppsVoters.map(function (x) { return "PPS " + x; }));
+    var ccTxt = kv.CC_ORIENTATION === "1" ? "CC1" : (kv.CC_ORIENTATION === "2" ? "CC2" : (kv.CC_ORIENTATION === "0" || !kv.CC_ORIENTATION ? "—" : kv.CC_ORIENTATION));
+    var formatVoterLines = function (prefix, rawList) {
+      var out = [];
+      for (var vi = 0; vi < rawList.length; vi++) {
+        var m = /^([^=]+)=en=([01])\s+v=(-?\d+)$/.exec(rawList[vi]);
+        if (m) {
+          if (m[2] !== "1") continue;
+          out.push(prefix + " " + m[1] + ": " + m[3] + " mA");
+        } else {
+          out.push(prefix + " " + rawList[vi]);
+        }
+      }
+      return out;
+    };
+    var voterLines = [];
+    if (isOnline && isUfcs) {
+      voterLines = formatVoterLines("UFCS", splitPipe(kv.UFCS_VOTERS));
+    } else if (isOnline && isPps) {
+      voterLines = formatVoterLines("PPS", splitPipe(kv.PPS_VOTERS));
+    }
     frag.appendChild(makeAdvSecTitle("线材与 EMark"));
     frag.appendChild(makeAdvKvGrid([
       ["EMark 线材类型", kv.EMARK_CABLE_TYPE || "无/未输出"],
@@ -2837,24 +2857,28 @@
       ["EMark 原始码", kv.EMARK_RAW || "—", true]
     ]));
     if (voterLines.length) {
-      var vTitle = makeAdvSecTitle(isOnline ? "内核线材与适配器投票上限" : "内核线材与适配器投票上限（未插线残留值）");
-      frag.appendChild(vTitle);
+      frag.appendChild(makeAdvSecTitle("内核线材与适配器投票上限"));
       frag.appendChild(makeAdvListBox(voterLines));
     }
 
+    var formatPpsPdoItem = function (raw) {
+      var m = /^([0-3])\s+(\S+)\s+(\S+)$/.exec(String(raw || "").trim());
+      if (!m) return "PPS 档位 (" + raw + ")";
+      var kind = m[1] === "0" ? "Fixed" : (m[1] === "3" ? "APDO (PPS)" : (m[1] === "1" ? "Battery" : "Variable"));
+      return "PPS " + kind + ": " + m[2] + " / " + m[3];
+    };
     var pdoLines = [];
-    var isSvooc = kv.CHARGE_TYPE === "14" || kv.ADAPTER_T === "svooc";
-    if (isSvooc) {
-      pdoLines.push("SVOOC 私有协议无 PDO/APDO 档位（仅通过 SID 与额定功率协商）");
+    if (isVooc) {
+      pdoLines.push("SVOOC 私有协议无 PDO/APDO 档位（仅通过 SID 与协商功率握手）");
     }
     var uPdos = splitPipe(kv.UFCS_PDOS);
     for (var ui = 0; ui < uPdos.length; ui++) pdoLines.push("UFCS " + uPdos[ui]);
     if (kv.PPS_PDO_ACTIVE) pdoLines.push("PPS 当前 " + kv.PPS_PDO_ACTIVE);
     var pPdos = splitPipe(kv.PPS_PDOS);
-    for (var pi = 0; pi < pPdos.length; pi++) pdoLines.push("PPS 档位 (" + pPdos[pi] + ")");
+    for (var pi = 0; pi < pPdos.length; pi++) pdoLines.push(formatPpsPdoItem(pPdos[pi]));
     var pdCaps = splitPipe(kv.PD_SOURCE_CAPS);
     for (var di = 0; di < pdCaps.length; di++) {
-      pdoLines.push((isSvooc ? "PD 基础兜底 " : "PD ") + pdCaps[di]);
+      pdoLines.push((isVooc ? "PD 基础兜底 " : "PD ") + pdCaps[di]);
     }
     frag.appendChild(makeAdvSecTitle("PDO / APDO 档位"));
     frag.appendChild(makeAdvListBox(pdoLines));
