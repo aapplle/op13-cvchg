@@ -194,6 +194,46 @@ pub(crate) fn eval_timer_reset_poll(
     }
 }
 
+/// Minimum interval between throttled `SHELL_INJECT rearm` log lines when a system daemon
+/// (e.g. MTK `horae`) periodically overwrites `shell_back/emul_temp`.
+pub(crate) const SHELL_INJECT_REARM_LOG_INTERVAL_MS: u64 = 300_000;
+
+/// Log action for a successful `shell_temp_inject_set()` write.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ShellInjectLogAction {
+    /// Initial activation or target value change -> log `SHELL_INJECT on ...`
+    On,
+    /// Periodic external overwrite recovery -> log `SHELL_INJECT rearm ... count=N`
+    Rearm(u64),
+    /// Rearm performed silently within the throttle window
+    Silent,
+}
+
+/// Pure helper deciding whether a successful `shell_temp_inject_set()` emits `on`,
+/// a throttled `rearm` summary, or stays silent while maintaining `(rearm_count, last_rearm_log_ms)`.
+pub(crate) fn eval_shell_inject_log(
+    prev_val: Option<i64>,
+    new_val: i64,
+    now_ms: u64,
+    rearm_count: &mut u64,
+    last_rearm_log_ms: &mut u64,
+) -> ShellInjectLogAction {
+    if prev_val != Some(new_val) {
+        *rearm_count = 0;
+        *last_rearm_log_ms = 0;
+        return ShellInjectLogAction::On;
+    }
+    *rearm_count = rearm_count.saturating_add(1);
+    if *rearm_count == 1
+        || now_ms.saturating_sub(*last_rearm_log_ms) >= SHELL_INJECT_REARM_LOG_INTERVAL_MS
+    {
+        *last_rearm_log_ms = now_ms;
+        ShellInjectLogAction::Rearm(*rearm_count)
+    } else {
+        ShellInjectLogAction::Silent
+    }
+}
+
 /// Check whether a `KernelParam` current actuator (e.g. `svooc_ibus_ma`) still holds
 /// the value previously committed (`last_hw_ma`). Comparing against `last_hw_ma` rather
 /// than the newly computed `bus_ma` avoids false `FORCE_REARM` logs whenever target steps
@@ -342,6 +382,8 @@ struct HwReconciler {
     svooc_warm_on: bool,
     svooc_init_cap_ma: i64,
     shell_inject_val: Option<i64>,
+    shell_inject_rearm_count: u64,
+    shell_inject_rearm_last_log_ms: u64,
     ladder_mv_last: i64,
     ladder_fail_logged: bool,
 }
@@ -393,9 +435,11 @@ impl HwReconciler {
         self.svooc_full_on = false;
         self.svooc_warm_on = false;
         self.shell_inject_val = None;
+        self.shell_inject_rearm_count = 0;
+        self.shell_inject_rearm_last_log_ms = 0;
     }
 
-    fn sync_hooks(&mut self, env: &SysEnv, h: DesiredHooks, engine: &mut ControlEngine) {
+    fn sync_hooks(&mut self, env: &SysEnv, h: DesiredHooks, engine: &mut ControlEngine, now_t: u64) {
         sync_bool_hook(env, "full_hook", h.full, &mut self.full_on, "FULL_HOOK");
 
         let lh_path = env.cvchg_param_dir.join("ladder_hook");
@@ -478,14 +522,41 @@ impl HwReconciler {
         if let Some(val) = h.shell_inject_val {
             if self.shell_inject_val != Some(val) || !shell_temp_inject_active(env) {
                 if let Some(tz) = shell_temp_inject_set(env, val) {
+                    let action = eval_shell_inject_log(
+                        self.shell_inject_val,
+                        val,
+                        now_t,
+                        &mut self.shell_inject_rearm_count,
+                        &mut self.shell_inject_rearm_last_log_ms,
+                    );
                     self.shell_inject_val = Some(val);
-                    log_line(&format!("SHELL_INJECT on val={} tz={}", val, tz.display()));
+                    match action {
+                        ShellInjectLogAction::On => {
+                            log_line(&format!("SHELL_INJECT on val={} tz={}", val, tz.display()));
+                        }
+                        ShellInjectLogAction::Rearm(count) => {
+                            log_line(&format!(
+                                "SHELL_INJECT rearm val={} tz={} count={}",
+                                val,
+                                tz.display(),
+                                count
+                            ));
+                        }
+                        ShellInjectLogAction::Silent => {}
+                    }
                 }
             }
         } else if self.shell_inject_val.is_some() || env.shell_inject_file().is_file() {
             shell_temp_inject_clear(env);
+            let rearms = self.shell_inject_rearm_count;
             self.shell_inject_val = None;
-            log_line("SHELL_INJECT off");
+            self.shell_inject_rearm_count = 0;
+            self.shell_inject_rearm_last_log_ms = 0;
+            if rearms > 0 {
+                log_line(&format!("SHELL_INJECT off (rearms={})", rearms));
+            } else {
+                log_line("SHELL_INJECT off");
+            }
         }
     }
 
@@ -722,7 +793,7 @@ impl HwReconciler {
         }
 
         // 4. Kernel hooks & shell_back injection
-        self.sync_hooks(env, hw.hooks, engine);
+        self.sync_hooks(env, hw.hooks, engine, now_t);
         self.initialized = true;
     }
 }

@@ -7046,6 +7046,59 @@ fn test_shell_inject_state_matrix_and_failsafe_high_soc_30s_handover() {
     let (_, s_off) = dispatch_webui(&env, &["status".into()]);
     assert!(s_off.contains("SHELL_INJECT_STATE=off\n"), "{}", s_off);
 
+    // 1b. SHELL_INJECT rearm log deduplication (MTK horae 12s overwrite throttling)
+    {
+        use crate::control::{
+            eval_shell_inject_log, ShellInjectLogAction, SHELL_INJECT_REARM_LOG_INTERVAL_MS,
+        };
+        let mut rearms = 0u64;
+        let mut last_log_ms = 0u64;
+        assert_eq!(
+            eval_shell_inject_log(None, 360, 1_000, &mut rearms, &mut last_log_ms),
+            ShellInjectLogAction::On
+        );
+        assert_eq!(rearms, 0);
+        // 1st external overwrite -> log immediately as Rearm(1)
+        assert_eq!(
+            eval_shell_inject_log(Some(360), 360, 13_000, &mut rearms, &mut last_log_ms),
+            ShellInjectLogAction::Rearm(1)
+        );
+        // Subsequent 12s overwrites within 5-minute throttle window -> Silent while counting
+        assert_eq!(
+            eval_shell_inject_log(Some(360), 360, 25_000, &mut rearms, &mut last_log_ms),
+            ShellInjectLogAction::Silent
+        );
+        assert_eq!(
+            eval_shell_inject_log(
+                Some(360),
+                360,
+                13_000 + SHELL_INJECT_REARM_LOG_INTERVAL_MS - 1,
+                &mut rearms,
+                &mut last_log_ms
+            ),
+            ShellInjectLogAction::Silent
+        );
+        assert_eq!(rearms, 3);
+        // Once throttle window elapses -> emit periodic summary Rearm(4)
+        assert_eq!(
+            eval_shell_inject_log(
+                Some(360),
+                360,
+                13_000 + SHELL_INJECT_REARM_LOG_INTERVAL_MS,
+                &mut rearms,
+                &mut last_log_ms
+            ),
+            ShellInjectLogAction::Rearm(4)
+        );
+        // Target value change -> emit On and reset rearm counter
+        assert_eq!(
+            eval_shell_inject_log(Some(360), 380, 400_000, &mut rearms, &mut last_log_ms),
+            ShellInjectLogAction::On
+        );
+        assert_eq!(rearms, 0);
+        assert_eq!(last_log_ms, 0);
+    }
+
     // 2. High-SOC 30s resting FAILSAFE_HOLD handover (prevents late-CV deadlock when OCV > warn-60mV)
     fs::write(env.device_model_cache_file(), "PKX110\n").unwrap();
     let _ = fs::remove_file(&env.conf_path);
