@@ -213,6 +213,13 @@ fn err_out(code: &str, detail: Option<&str>) -> String {
 pub fn cmd_status(env: &SysEnv) -> String {
     let mod_ver = read_module_version(env);
     let (cfg, policy) = load_config_and_policy(env);
+    let night_active = cfg.night_thermal_enable == 1
+        && crate::config::is_night_window(
+            crate::sys::local_hhmm_if_locked(),
+            cfg.night_thermal_start,
+            cfg.night_thermal_end,
+        );
+    let eff_thermal_target = cfg.effective_thermal_target(night_active);
     let device_model = policy.model.clone();
     let mod_dis = u8::from(env.mod_dir.join("disable").is_file());
     let pids = find_module_pids_fast(env);
@@ -316,6 +323,7 @@ pub fn cmd_status(env: &SysEnv) -> String {
     let mut st_cv_only = false;
     let mut st_drop_count: i64 = 0;
     let mut st_proto_replug_mask: u8 = 0;
+    let mut active_csv = String::new();
     let mut dyn_ceil = String::new();
     let mut th_pred = String::new();
     let mut last_target: i64 = 0;
@@ -357,6 +365,11 @@ pub fn cmd_status(env: &SysEnv) -> String {
                             if let Some(n) = parse_u64_strict(v) {
                                 st_proto_replug_mask = n as u8;
                             }
+                        }
+                        "CSV_FILE"
+                            if !v.contains('/') && !v.contains('\\') && validate_csv_name(v) =>
+                        {
+                            active_csv = v.to_string();
                         }
                         _ => {}
                     }
@@ -629,6 +642,8 @@ pub fn cmd_status(env: &SysEnv) -> String {
     out.push_str(&format!("ZW_PID={}\n", pids.ctl_pid));
     out.push_str(&format!("CW_PID={}\n", pids.wait_pid));
     out.push_str(&format!("CTL_PHASE={}\n", ctl_phase));
+    out.push_str(&format!("ACTIVE_CSV={}\n", active_csv));
+    out.push_str(&format!("ADV_SIG={}\n", crate::adv_info::session_adv_sig(env)));
     out.push_str(&format!("HT_HOLD={}\n", u8::from(ht_hold)));
     out.push_str(&format!("PLC_BYPASS={}\n", u8::from(plc_active)));
     out.push_str(&format!("PLC_STATUS={}\n", plc_status));
@@ -668,6 +683,8 @@ pub fn cmd_status(env: &SysEnv) -> String {
     out.push_str(&format!("DYN_CAP={}\n", dyn_cap));
     out.push_str(&format!("DYN_CEILING={}\n", dyn_ceil));
     out.push_str(&format!("THERMAL_PRED={}\n", th_pred));
+    out.push_str(&format!("NIGHT_ACTIVE={}\n", u8::from(night_active)));
+    out.push_str(&format!("EFF_THERMAL_TARGET={}\n", eff_thermal_target));
     out.push_str(&format!("UFCS_DIS_ACTIVE={}\n", ufcs_dis_act));
     out.push_str(&format!("UFCS_DIS_VAL={}\n", ufcs_dis_val));
     out.push_str(&format!("VOOC_DIS_ACTIVE={}\n", vooc_dis_act));
@@ -913,10 +930,14 @@ pub fn cmd_set_conf(env: &SysEnv, args: &[String]) -> (i32, String) {
     let old_bypass_buck = cfg.bypass_force_buck;
     let old_cell_series = cfg.cell_series;
 
+    let mut touched_night_win = false;
     for arg in args {
         let Some((k, v)) = arg.split_once('=') else {
             return (1, err_out("invalid_arg", Some(arg)));
         };
+        if matches!(k, "NIGHT_THERMAL_START" | "NIGHT_THERMAL_END") {
+            touched_night_win = true;
+        }
         if let Err(e) = cfg.set_var(k, v) {
             return (1, err_out(e.code, Some(&e.detail)));
         }
@@ -924,6 +945,10 @@ pub fn cmd_set_conf(env: &SysEnv, args: &[String]) -> (i32, String) {
 
     if cfg.cell_series != old_cell_series {
         policy = DevicePolicy::resolve(env, cfg.cell_series);
+    }
+
+    if touched_night_win && cfg.night_thermal_start == cfg.night_thermal_end {
+        return (1, err_out("invalid_value", Some("NIGHT_THERMAL_WINDOW")));
     }
 
     if let Err(e) = cfg.validate_for(&policy) {
@@ -1044,6 +1069,7 @@ pub fn cmd_stop_and_clear(env: &SysEnv) -> String {
     let _ = fs::remove_file(env.thermal_file());
     let _ = fs::remove_file(env.state_file());
     let _ = fs::remove_file(env.wait_pid_file());
+    crate::adv_info::clear_session_adv_info(env);
     if env.log_file().is_file() {
         if let Ok(mut f) = OpenOptions::new().append(true).open(env.log_file()) {
             let _ = writeln!(f, "[{}] STOP_AND_CLEAR", format_ymd_hms());
@@ -1071,6 +1097,10 @@ pub fn cmd_restart_service(env: &SysEnv) -> (i32, String) {
     let _ = fs::remove_file(env.thermal_file());
     let _ = fs::remove_file(env.state_file());
     let _ = fs::remove_file(env.wait_pid_file());
+    // Preserve `.session_adv` when restarting while still plugged in (dmesg may have rotated).
+    if read_trimmed(&env.usb_online_file).as_deref() != Some("1") {
+        crate::adv_info::clear_session_adv_info(env);
+    }
     let _ = fs::remove_dir_all(env.service_lock_dir());
 
     let self_exe = std::env::current_exe().unwrap_or_else(|_| env.mod_dir.join("bin/cvchg"));
@@ -1737,6 +1767,10 @@ pub fn dispatch_webui(env: &SysEnv, args: &[String]) -> (i32, String) {
     match sub {
         "status" => (0, cmd_status(env)),
         "nodes" => (0, cmd_nodes(env)),
+        "adv_info" => {
+            let refresh = rest.first().map(|s| s.as_str()) == Some("refresh");
+            (0, crate::adv_info::cmd_adv_info(env, refresh))
+        }
         "diag" => (0, cmd_diag(env)),
         "set_conf" => cmd_set_conf(env, rest),
         "reset_conf" => cmd_reset_conf(env),

@@ -15,7 +15,7 @@
   </style>
   <script>try{var _t=localStorage.getItem("cvchg_theme");if(_t==="dark"||_t==="light")document.documentElement.setAttribute("data-theme",_t);}catch(e){}</script>
   <link rel="stylesheet" href="https://mui.kernelsu.org/internal/insets.css">
-  <link rel="stylesheet" href="style.css?v=104">
+  <link rel="stylesheet" href="style.css?v=109">
 </head>
 <body>
   <div class="busybar" id="busyBar" hidden><span></span></div>
@@ -147,6 +147,24 @@
         </section>
 
         <!-- 充电会话曲线 -->
+        <!-- 充电高级参数摘要卡（点击从底部弹出完整信息） -->
+        <section class="coui-card list-card adv-entry-card">
+          <button type="button" class="menu-row" id="openAdvInfoBtn" aria-haspopup="dialog" aria-expanded="false">
+            <span class="menu-ico ico-green">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M13 2L3 14h9l-1 8 10-12h-9l1-8z"></path>
+              </svg>
+            </span>
+            <span class="csv-picker-text">
+              <span class="menu-label">充电高级参数</span>
+              <span class="csv-picker-sub" id="advCardSummary">协议 · 适配器 · EMark · PDO · 路径阻抗</span>
+            </span>
+            <span class="menu-meta csv-picker-val" id="advCardMeta">查看</span>
+            <span class="menu-chevron">›</span>
+          </button>
+        </section>
+
+        <!-- 充电会话曲线（实时更新） -->
         <div class="section-head">
           <span class="section-label">充电会话曲线</span>
           <div class="head-btns">
@@ -307,6 +325,32 @@
           <label class="field-row" for="inThermalFloor">
             <span class="field-text"><span class="field-title">温控最低电流</span><span class="field-sub">300 – 2000 mA</span></span>
             <span class="field-input"><input id="inThermalFloor" type="number" inputmode="numeric" step="10" min="300" max="2000"><em>mA</em></span>
+          </label>
+          <div class="list-sep"></div>
+          <div class="switch-row">
+            <div class="switch-text">
+              <div class="switch-title-line">
+                <span class="switch-title">夜间温控</span>
+                <span class="mini-tag gray" id="nightThermalPill">已关闭</span>
+              </div>
+              <div class="switch-desc">开启后仅在夜间时段切换目标平衡温度，其余保护护栏不变（支持跨午夜，起止须不同，需系统时区已就绪）</div>
+            </div>
+            <button class="coui-switch-btn" id="nightThermalSwitch" type="button" role="switch" aria-checked="false"><span class="coui-switch-thumb"></span></button>
+          </div>
+          <div class="list-sep"></div>
+          <label class="field-row" for="inNightStart">
+            <span class="field-text"><span class="field-title">夜间开始时间</span><span class="field-sub">本地时间（如 23:00）</span></span>
+            <span class="field-input"><input id="inNightStart" class="field-time-input" type="text" value="23:00" readonly inputmode="none" role="button" aria-haspopup="dialog" aria-controls="timePickerBackdrop" aria-label="夜间开始时间"></span>
+          </label>
+          <div class="list-sep"></div>
+          <label class="field-row" for="inNightEnd">
+            <span class="field-text"><span class="field-title">夜间结束时间</span><span class="field-sub">本地时间（如 07:00，须不同于开始）</span></span>
+            <span class="field-input"><input id="inNightEnd" class="field-time-input" type="text" value="07:00" readonly inputmode="none" role="button" aria-haspopup="dialog" aria-controls="timePickerBackdrop" aria-label="夜间结束时间"></span>
+          </label>
+          <div class="list-sep"></div>
+          <label class="field-row" for="inNightThermalTarget">
+            <span class="field-text"><span class="field-title">夜间目标温度</span><span class="field-sub" id="nightThermalTargetSub">30 – 49.5 °C · 夜间闭环稳态目标</span></span>
+            <span class="field-input"><input id="inNightThermalTarget" type="number" inputmode="decimal" step="0.5" min="30" max="49.5"><em>°C</em></span>
           </label>
           <div class="list-sep"></div>
           <label class="field-row" for="inEngageMaxTemp">
@@ -756,6 +800,29 @@
     </div>
   </div>
 
+  <!-- COUI 充电高级参数底部滑出弹窗 -->
+  <div class="sheet-mask csv-detail-mask" id="advBackdrop" aria-hidden="true">
+    <div class="coui-sheet csv-detail-sheet" id="advSheet" role="dialog" aria-modal="true" aria-labelledby="advSheetTitle">
+      <div class="sheet-drag-zone" id="advDragZone">
+        <div class="sheet-handle"></div>
+        <div class="csv-modal-head-center">
+          <span class="mini-tag green" id="advCaptureBadge">只读采集</span>
+          <h2 class="sheet-title" id="advSheetTitle">充电高级参数</h2>
+          <p class="csv-modal-sub sheet-sub-actions">
+            <span id="advSheetSub">本次充电握手缓存 + 实时节点</span>
+            <button class="coui-text-btn sheet-inline-btn" id="reloadAdvBtn" type="button">重新采集</button>
+          </p>
+        </div>
+      </div>
+      <div class="sheet-body" id="advSheetBody">
+        <div class="vot-empty">打开后自动读取…</div>
+      </div>
+      <div class="sheet-actions">
+        <button class="coui-sheet-cancel" id="advCloseBtn" type="button">关闭</button>
+      </div>
+    </div>
+  </div>
+
   <!-- COUI 硬件侦察 (recon) 二级底部滑出弹窗 -->
   <div class="sheet-mask csv-detail-mask" id="reconBackdrop" aria-hidden="true">
     <div class="coui-sheet csv-detail-sheet" id="reconSheet" role="dialog" aria-modal="true" aria-labelledby="reconSheetTitle">
@@ -808,7 +875,32 @@
     </div>
   </div>
 
+  <!-- ColorOS 17 / iOS 风格 24 小时制无限循环滚轮时间选择器 -->
+  <div class="sheet-mask csv-picker-mask" id="timePickerBackdrop" aria-hidden="true">
+    <div class="coui-sheet tp-sheet" id="timePickerSheet" role="dialog" aria-modal="true" aria-labelledby="timePickerTitle">
+      <div class="sheet-drag-zone" id="timePickerDragZone">
+        <div class="sheet-handle"></div>
+        <div class="csv-modal-head-center">
+          <h2 class="sheet-title" id="timePickerTitle">选择时间</h2>
+          <p class="csv-modal-sub tp-preview-sub" id="timePickerPreview">23:00 – 07:00</p>
+        </div>
+      </div>
+      <div class="tp-drum">
+        <div class="tp-wheel-indicator" aria-hidden="true"></div>
+        <div class="tp-wheel-wrap">
+          <div class="tp-col" id="timePickerHourCol" role="listbox" aria-label="小时"></div>
+          <div class="tp-col" id="timePickerMinCol" role="listbox" aria-label="分钟"></div>
+        </div>
+      </div>
+      <div class="tp-presets" id="timePickerPresets" aria-label="常用时间"></div>
+      <div class="sheet-actions">
+        <button class="coui-primary-btn" id="timePickerOkBtn" type="button">确定</button>
+        <button class="coui-sheet-cancel" id="timePickerCancelBtn" type="button">取消</button>
+      </div>
+    </div>
+  </div>
+
   <div class="coui-toast" id="toast" role="status" aria-live="polite" hidden></div>
-  <script src="app.js?v=91"></script>
+  <script src="app.js?v=103"></script>
 </body>
 </html>

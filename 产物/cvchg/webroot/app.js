@@ -4,6 +4,8 @@
 
   var DEFAULT_MODULE_DIR = "/data/adb/modules/cvchg";
   var POLL_MS = 2500;
+  var LIVE_CSV_REFRESH_MS = 12000;
+  var LIVE_CSV_WAIT_MS = 3000;
   var OP_TIMEOUT_MS = 25000;
   var CSV_NAME_RE = /^cvchg-run-[0-9]{1,20}\.csv(\.gz)?$/;
 
@@ -114,6 +116,7 @@
   var FORM_FIELDS = [
     ["THERMAL_TARGET",          "inThermalTarget",    "目标平衡温度",             10, 450,   false],
     ["DERATE_FLOOR_MA",         "inThermalFloor",     "温控最低电流",             1,  910,   false],
+    ["NIGHT_THERMAL_TARGET",    "inNightThermalTarget", "夜间目标温度",           10, 380,   false],
     ["SHELL_TEMP_INJECT_VAL",   "inShellInjectVal",   "自定义注入壳温",           10, 360,   false],
     ["ENGAGE_MAX_TEMP",         "inEngageMaxTemp",    "退回阈值 MAX_TEMP",        10, 495,   false],
     ["ENGAGE_RESUME_TEMP",      "inEngageResumeTemp", "恢复阈值 RESUME_TEMP",     10, 475,   false],
@@ -161,7 +164,8 @@
     ["SHELL_TEMP_INJECT",  "shellInjectSwitch", 1],
     ["BYPASS_FORCE_BUCK",  "bypassBuckSwitch",  0],
     ["LADDER_HOOK_ENABLE", "ladderSwitch",      1],
-    ["FULL_HOOK_ENABLE",   "fullHookSwitch",    1]
+    ["FULL_HOOK_ENABLE",   "fullHookSwitch",    1],
+    ["NIGHT_THERMAL_ENABLE", "nightThermalSwitch", 0]
   ];
 
   var TR_KEYS = {
@@ -262,6 +266,14 @@
   var lastTuningCfgKey = null;
   var lastCsvListKey = null;
   var lastTopCsv = "";
+  var lastActiveCsv = "";
+  var lastCtlPhase = "";
+  var lastWiredOnline = "";
+  var lastCsvRefreshMs = 0;
+  var liveCsvRefreshing = false;
+  var pendingEndedCsvRefresh = false;
+  var csvDoneRefreshTimer = null;
+  var userPinnedHistoryCsv = false;
   var refreshing = false;
   var lastNodesKey = "";
   var nodeRowRefs = [];
@@ -521,9 +533,11 @@
 
   // 按 z-index 从顶到底排列的底部弹层注册表（统一滚动锁、防穿透与 Escape 关闭）
   var SHEET_LAYERS = [
-    { mask: "modalBackdrop",    sheet: "modalSheet",    close: closeModal },
-    { mask: "csvSheet",         sheet: "csvSheetPanel", close: closeCsvSheet },
-    { mask: "reconBackdrop",    sheet: "reconSheet",    close: closeReconSheet },
+    { mask: "modalBackdrop",      sheet: "modalSheet",      close: closeModal },
+    { mask: "timePickerBackdrop", sheet: "timePickerSheet", close: closeTimePicker },
+    { mask: "csvSheet",           sheet: "csvSheetPanel",   close: closeCsvSheet },
+    { mask: "advBackdrop",        sheet: "advSheet",        close: closeAdvSheet },
+    { mask: "reconBackdrop",      sheet: "reconSheet",      close: closeReconSheet },
     { mask: "logBackdrop",      sheet: "logSheet",      close: closeLogSheet },
     { mask: "csvModalBackdrop", sheet: "csvModalSheet", close: closeCsvModal }
   ];
@@ -710,6 +724,12 @@
       base = "高温退回阈值无效：需满足 30°C ≤ 恢复 < 退回 ≤ 49.5°C";
     } else if (code === "invalid_value" && kv && kv.DETAIL === "THERMAL_TARGET") {
       base = "目标平衡温度需在 30.0 – 49.5°C 范围内";
+    } else if (code === "invalid_value" && kv && kv.DETAIL === "NIGHT_THERMAL_TARGET") {
+      base = "夜间目标温度需在 30.0 – 49.5°C 范围内";
+    } else if (code === "invalid_value" && kv && kv.DETAIL === "NIGHT_THERMAL_WINDOW") {
+      base = "夜间温控开始与结束时间不能相同";
+    } else if (code === "invalid_value" && kv && (kv.DETAIL === "NIGHT_THERMAL_START" || kv.DETAIL === "NIGHT_THERMAL_END")) {
+      base = "夜间温控时间格式无效（需为 00:00–23:59）";
     } else {
       base = ERR_MAP[code] || (fallbackMsg + (code ? (": " + code) : (res && res.code !== 0 ? (" (exit=" + res.code + ")") : "")));
     }
@@ -1165,8 +1185,14 @@
     setText("targetVal", d.LAST_TARGET_MA || "0");
     setText("targetUnit", "mA · TR " + trText);
 
-    // 智能温控（闭环）状态
-    setText("thermalTargetVal", (num(d.CFG_THERMAL_TARGET, 450) / 10).toFixed(1));
+    // 智能温控（闭环）状态（启用夜间温控时明确区分 ·日 / ·夜）
+    var effTgt = d.EFF_THERMAL_TARGET !== undefined && d.EFF_THERMAL_TARGET !== ""
+      ? num(d.EFF_THERMAL_TARGET, num(d.CFG_THERMAL_TARGET, 450))
+      : num(d.CFG_THERMAL_TARGET, 450);
+    var nightBadge = d.NIGHT_ACTIVE === "1"
+      ? "·夜"
+      : (d.CFG_NIGHT_THERMAL_ENABLE === "1" ? "·日" : "");
+    setText("thermalTargetVal", (effTgt / 10).toFixed(1) + nightBadge);
     setText("thermalCeil", effCeil);
     var thermalActive = hasDynCeil || d.CTL_PHASE === "engaged" || d.CTL_PHASE === "cv_only" || d.CTL_PHASE === "hard_red" || d.CTL_PHASE === "emerg";
     var hasThermalPred = d.THERMAL_PRED !== undefined && d.THERMAL_PRED !== "" && isFinite(Number(d.THERMAL_PRED)) && (thermalActive || num(d.THERMAL_PRED, 0) !== 0);
@@ -1187,6 +1213,19 @@
   }
 
   function renderTuningPills(d, ctx) {
+    var nightPill = $("nightThermalPill");
+    if (nightPill) {
+      if (d.NIGHT_ACTIVE === "1") {
+        nightPill.className = "mini-tag blue";
+        nightPill.textContent = "夜间生效中";
+      } else if (d.CFG_NIGHT_THERMAL_ENABLE === "1") {
+        nightPill.className = "mini-tag green";
+        nightPill.textContent = "已启用 · 日间";
+      } else {
+        nightPill.className = "mini-tag gray";
+        nightPill.textContent = "已关闭";
+      }
+    }
     var ufcsOn = d.CFG_UFCS_ENABLE === "1";
     var voocOn = d.CFG_VOOC_ENABLE === "1";
     var ppsOn  = d.CFG_PPS_ENABLE === "1";
@@ -1493,6 +1532,7 @@
     d.CFG_LADDER_HOOK_ENABLE = d.CFG_LADDER_HOOK_ENABLE === "0" ? "0" : "1";
     d.CFG_SHELL_TEMP_INJECT  = d.CFG_SHELL_TEMP_INJECT  === "0" ? "0" : "1";
     d.CFG_BYPASS_FORCE_BUCK  = d.CFG_BYPASS_FORCE_BUCK  === "1" ? "1" : "0";
+    d.CFG_NIGHT_THERMAL_ENABLE = d.CFG_NIGHT_THERMAL_ENABLE === "1" ? "1" : "0";
     if (d.CFG_CELL_SERIES !== "1" && d.CFG_CELL_SERIES !== "2") d.CFG_CELL_SERIES = "0";
 
     state.status = d;
@@ -1511,8 +1551,16 @@
     renderDiagMetrics(d, ctx);
 
     if (state.tab === "overview" && !state.csvLoaded && !state.csvLoading) {
+      lastActiveCsv = isValidCsvName(d.ACTIVE_CSV || "") ? String(d.ACTIVE_CSV) : "";
+      lastCtlPhase = String(d.CTL_PHASE || "");
+      lastWiredOnline = String(d.WIRED_ONLINE || "");
+      lastCsvRefreshMs = Date.now();
       triggerLoadDiag(true);
+    } else {
+      maybeRefreshLiveCsv(d);
     }
+
+    syncAdvFromStatus(d);
 
     var activeEl = document.activeElement;
     var editingTuning = !!(activeEl && activeEl.tagName === "INPUT" && $("tab-tuning") && $("tab-tuning").contains(activeEl));
@@ -1525,6 +1573,277 @@
     }
   }
 
+  function pad2(n) {
+    return (n < 10 ? "0" : "") + n;
+  }
+
+  function formatHhmm(v, fallback) {
+    var n = Math.round(num(v, fallback));
+    if (!isFinite(n) || n < 0 || n > 2359 || (n % 100) >= 60) n = fallback;
+    var hh = Math.floor(n / 100);
+    var mm = n % 100;
+    return pad2(hh) + ":" + pad2(mm);
+  }
+
+  // ---- ColorOS 17 / iOS 风格 24 小时制无限循环 3D 滚轮时间选择器（零依赖）----
+  var TP_ITEM_H = 42;
+  var TP_CYCLES = 7;
+  var TP_MID_CYCLE = 3;
+  var tpTargetId = "";
+  var tpHour = 23;
+  var tpMin = 0;
+  var tpBuilt = false;
+  var tpScrollRaf = 0;
+  var tpRecenterTimers = { h: 0, m: 0 };
+  var tpTouching = { h: false, m: false };
+  var tpTargetVal = { h: null, m: null };
+  var tpLastRange = { h: [0, -1], m: [0, -1] };
+  var TP_PRESETS = {
+    inNightStart: ["22:00", "22:30", "23:00", "23:30", "00:00"],
+    inNightEnd:   ["06:00", "06:30", "07:00", "07:30", "08:00"]
+  };
+
+  function buildTimePickerCols() {
+    if (tpBuilt) return;
+    var hCol = $("timePickerHourCol");
+    var mCol = $("timePickerMinCol");
+    if (!hCol || !mCol) return;
+    var fill = function (col, count, kind) {
+      var frag = document.createDocumentFragment();
+      var total = count * TP_CYCLES;
+      for (var i = 0; i < total; i++) {
+        var v = i % count;
+        var item = document.createElement("div");
+        item.className = "tp-item";
+        item.setAttribute("role", "option");
+        item.setAttribute("data-kind", kind);
+        item.setAttribute("data-idx", String(i));
+        item.setAttribute("data-val", String(v));
+        item.textContent = pad2(v);
+        frag.appendChild(item);
+      }
+      col.replaceChildren(frag);
+    };
+    fill(hCol, 24, "h");
+    fill(mCol, 60, "m");
+    tpBuilt = true;
+  }
+
+  function applyTpWheel3d(colId, kind) {
+    var col = $(colId);
+    if (!col) return 0;
+    var items = col.children;
+    if (!items.length) return 0;
+    var exact = col.scrollTop / TP_ITEM_H;
+    var center = Math.max(0, Math.min(items.length - 1, Math.round(exact)));
+    var minI = Math.max(0, Math.floor(exact) - 4);
+    var maxI = Math.min(items.length - 1, Math.ceil(exact) + 4);
+    var prev = tpLastRange[kind];
+    for (var p = prev[0]; p <= prev[1]; p++) {
+      if (p < minI || p > maxI) {
+        var oldEl = items[p];
+        if (oldEl) {
+          oldEl.style.transform = "";
+          oldEl.style.opacity = "";
+          oldEl.classList.remove("active");
+          oldEl.setAttribute("aria-selected", "false");
+        }
+      }
+    }
+    for (var i = minI; i <= maxI; i++) {
+      var el = items[i];
+      var dist = i - exact;
+      var abs = Math.min(3, Math.abs(dist));
+      var rot = Math.max(-68, Math.min(68, -dist * 25));
+      var sc = 1 - abs * 0.11;
+      var op = abs < 0.45 ? 1 : Math.max(0.08, 0.58 - (abs - 1) * 0.34);
+      el.style.transform = "perspective(260px) rotateX(" + rot.toFixed(1) + "deg) scale(" + sc.toFixed(3) + ")";
+      el.style.opacity = op.toFixed(2);
+      var on = i === center;
+      el.classList.toggle("active", on);
+      el.setAttribute("aria-selected", on ? "true" : "false");
+    }
+    tpLastRange[kind] = [minI, maxI];
+    return center;
+  }
+
+  function parseHhmmPair(str, fbH, fbM) {
+    var m = /^(\d{1,2}):(\d{2})$/.exec(String(str || "").trim());
+    if (!m) return [fbH, fbM];
+    var h = Number(m[1]), mn = Number(m[2]);
+    if (!isFinite(h) || h < 0 || h > 23 || !isFinite(mn) || mn < 0 || mn > 59) return [fbH, fbM];
+    return [h, mn];
+  }
+
+  function updateTimePickerUI() {
+    var curStr = pad2(tpHour) + ":" + pad2(tpMin);
+    var previewEl = $("timePickerPreview");
+    if (previewEl) {
+      var sStr = tpTargetId === "inNightStart" ? curStr : (($("inNightStart") && $("inNightStart").value) || "23:00");
+      var eStr = tpTargetId === "inNightEnd" ? curStr : (($("inNightEnd") && $("inNightEnd").value) || "07:00");
+      var sp = parseHhmmPair(sStr, 23, 0);
+      var ep = parseHhmmPair(eStr, 7, 0);
+      var sm = sp[0] * 60 + sp[1];
+      var em = ep[0] * 60 + ep[1];
+      if (sm === em) {
+        previewEl.classList.add("warn");
+        previewEl.textContent = sStr + " – " + eStr + " · 起止时间不能相同";
+      } else {
+        previewEl.classList.remove("warn");
+        var diff = (em - sm + 1440) % 1440;
+        var dh = Math.floor(diff / 60);
+        var dm = diff % 60;
+        var dur = (dh > 0 ? dh + " 小时" : "") + (dh > 0 && dm > 0 ? " " : "") + (dm > 0 ? dm + " 分钟" : "");
+        previewEl.textContent = "夜间时段 " + sStr + " – " + eStr + "（" + (sm > em ? "跨午夜 · " : "") + "共 " + dur + "）";
+      }
+    }
+    var pWrap = $("timePickerPresets");
+    if (pWrap) {
+      var btns = pWrap.querySelectorAll(".chip-btn");
+      for (var j = 0; j < btns.length; j++) {
+        btns[j].classList.toggle("active", btns[j].getAttribute("data-time") === curStr);
+      }
+    }
+  }
+
+  function recenterTpColIfNeeded(colId, count, kind) {
+    if (tpTouching[kind]) return;
+    var col = $(colId);
+    if (!col) return;
+    var idx = Math.round(col.scrollTop / TP_ITEM_H);
+    if (idx < count * 2 || idx >= count * (TP_CYCLES - 2)) {
+      var val = ((idx % count) + count) % count;
+      var targetIdx = TP_MID_CYCLE * count + val;
+      col.scrollTop = targetIdx * TP_ITEM_H;
+      applyTpWheel3d(colId, kind);
+    }
+  }
+
+  function scheduleTpRecenter(colId, count, kind) {
+    if (tpRecenterTimers[kind]) clearTimeout(tpRecenterTimers[kind]);
+    tpRecenterTimers[kind] = setTimeout(function () {
+      tpRecenterTimers[kind] = 0;
+      if (tpTouching[kind]) return;
+      tpTargetVal[kind] = null;
+      recenterTpColIfNeeded(colId, count, kind);
+      syncTimePickerFromScroll();
+    }, 150);
+  }
+
+  function scrollTimePickerTo(h, m, smooth) {
+    var targetH = Math.max(0, Math.min(23, h));
+    var targetM = Math.max(0, Math.min(59, m));
+    tpHour = targetH;
+    tpMin = targetM;
+    tpTargetVal.h = smooth ? targetH : null;
+    tpTargetVal.m = smooth ? targetM : null;
+    var moveCol = function (colId, count, targetVal, kind) {
+      var col = $(colId);
+      if (!col) return;
+      var destIdx;
+      if (smooth) {
+        // Shortest circular step around the drum (e.g. 23 -> 00 scrolls forward 1 tick).
+        var curIdx = Math.round(col.scrollTop / TP_ITEM_H);
+        var curVal = ((curIdx % count) + count) % count;
+        var delta = targetVal - curVal;
+        if (delta > count / 2) delta -= count;
+        if (delta < -count / 2) delta += count;
+        destIdx = curIdx + delta;
+        if (destIdx < count || destIdx >= count * (TP_CYCLES - 1)) {
+          destIdx = TP_MID_CYCLE * count + targetVal;
+        }
+        if (col.scrollTo) col.scrollTo({ top: destIdx * TP_ITEM_H, behavior: "smooth" });
+        else col.scrollTop = destIdx * TP_ITEM_H;
+        scheduleTpRecenter(colId, count, kind);
+      } else {
+        destIdx = TP_MID_CYCLE * count + targetVal;
+        col.scrollTop = destIdx * TP_ITEM_H;
+      }
+      applyTpWheel3d(colId, kind);
+    };
+    moveCol("timePickerHourCol", 24, targetH, "h");
+    moveCol("timePickerMinCol", 60, targetM, "m");
+    updateTimePickerUI();
+  }
+
+  function syncTimePickerFromScroll() {
+    var hIdx = applyTpWheel3d("timePickerHourCol", "h");
+    var mIdx = applyTpWheel3d("timePickerMinCol", "m");
+    if (tpTargetVal.h === null) tpHour = ((hIdx % 24) + 24) % 24;
+    if (tpTargetVal.m === null) tpMin = ((mIdx % 60) + 60) % 60;
+    updateTimePickerUI();
+  }
+
+  function openTimePicker(inputId, title) {
+    var el = $(inputId);
+    if (!el || el.disabled) return;
+    buildTimePickerCols();
+    tpTargetId = inputId;
+    setText("timePickerTitle", title || "选择时间");
+    var fbH = inputId === "inNightEnd" ? 7 : 23;
+    var pair = parseHhmmPair(el.value, fbH, 0);
+
+    var pWrap = $("timePickerPresets");
+    if (pWrap) {
+      var list = TP_PRESETS[inputId] || ["22:00", "23:00", "07:00", "08:00"];
+      var pFrag = document.createDocumentFragment();
+      for (var i = 0; i < list.length; i++) {
+        var btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "chip-btn";
+        btn.setAttribute("data-time", list[i]);
+        btn.textContent = list[i];
+        pFrag.appendChild(btn);
+      }
+      pWrap.replaceChildren(pFrag);
+    }
+
+    openSheetMask("timePickerBackdrop", "timePickerSheet");
+    scrollTimePickerTo(pair[0], pair[1], false);
+    requestAnimationFrame(function () {
+      scrollTimePickerTo(pair[0], pair[1], false);
+    });
+  }
+
+  function closeTimePicker() {
+    if (tpScrollRaf) { cancelAnimationFrame(tpScrollRaf); tpScrollRaf = 0; }
+    if (tpRecenterTimers.h) { clearTimeout(tpRecenterTimers.h); tpRecenterTimers.h = 0; }
+    if (tpRecenterTimers.m) { clearTimeout(tpRecenterTimers.m); tpRecenterTimers.m = 0; }
+    tpTouching.h = false;
+    tpTouching.m = false;
+    tpTargetVal.h = null;
+    tpTargetVal.m = null;
+    closeSheetMask("timePickerBackdrop", "timePickerSheet");
+    tpTargetId = "";
+  }
+
+  function confirmTimePicker() {
+    var el = tpTargetId ? $(tpTargetId) : null;
+    if (!el) {
+      closeTimePicker();
+      return;
+    }
+    var val = pad2(tpHour) + ":" + pad2(tpMin);
+    el.value = val;
+    setDirty(isFormDirty());
+    var otherId = tpTargetId === "inNightStart" ? "inNightEnd" : (tpTargetId === "inNightEnd" ? "inNightStart" : "");
+    closeTimePicker();
+    if (otherId && $(otherId) && $(otherId).value === val) {
+      toast("起止时间目前相同，应用前请记得调整");
+    }
+  }
+
+  function parseHhmmInput(inputId, label) {
+    var el = $(inputId);
+    if (!el) return null;
+    var s = String(el.value || "").trim();
+    var m = /^(\d{1,2}):(\d{2})$/.exec(s);
+    if (!m) { toast(label + "格式无效"); return null; }
+    var hh = Number(m[1]), mm = Number(m[2]);
+    if (hh < 0 || hh > 23 || mm < 0 || mm > 59) { toast(label + "超出范围"); return null; }
+    return hh * 100 + mm;
+  }
+
   function tuningCfgSig(d) {
     var parts = [];
     for (var i = 0; i < FORM_FIELDS.length; i++) {
@@ -1533,6 +1852,8 @@
     for (var s = 0; s < SWITCH_FIELDS.length; s++) {
       parts.push(valOr(d["CFG_" + SWITCH_FIELDS[s][0]], ""));
     }
+    parts.push(valOr(d.CFG_NIGHT_THERMAL_START, "2300"));
+    parts.push(valOr(d.CFG_NIGHT_THERMAL_END, "700"));
     parts.push(valOr(d.CFG_CELL_SERIES, "0"));
     return parts.join("|");
   }
@@ -1564,6 +1885,12 @@
     if (csVal !== 1 && csVal !== 2) csVal = 0;
     baseline.CELL_SERIES = csVal;
     setSelectedCellSeries(csVal);
+    var ns = Math.round(num(d.CFG_NIGHT_THERMAL_START, 2300));
+    var ne = Math.round(num(d.CFG_NIGHT_THERMAL_END, 700));
+    baseline.NIGHT_THERMAL_START = ns;
+    baseline.NIGHT_THERMAL_END = ne;
+    if ($("inNightStart")) $("inNightStart").value = formatHhmm(ns, 2300);
+    if ($("inNightEnd")) $("inNightEnd").value = formatHhmm(ne, 700);
     state.formBaseline = baseline;
     syncFsRecoverMax(baseline.WARN_ZONE);
     setDirty(false);
@@ -1587,6 +1914,12 @@
     }
     if (base.CELL_SERIES !== undefined) {
       setSelectedCellSeries(base.CELL_SERIES);
+    }
+    if (base.NIGHT_THERMAL_START !== undefined && $("inNightStart")) {
+      $("inNightStart").value = formatHhmm(base.NIGHT_THERMAL_START, 2300);
+    }
+    if (base.NIGHT_THERMAL_END !== undefined && $("inNightEnd")) {
+      $("inNightEnd").value = formatHhmm(base.NIGHT_THERMAL_END, 700);
     }
     syncFsRecoverMax(base.WARN_ZONE);
     updateCollapsibleBadges();
@@ -1621,6 +1954,12 @@
     if (kvMap.hasOwnProperty("CELL_SERIES")) {
       var cs = num(kvMap.CELL_SERIES, 0);
       state.formBaseline.CELL_SERIES = (cs === 1 || cs === 2) ? cs : 0;
+    }
+    if (kvMap.hasOwnProperty("NIGHT_THERMAL_START")) {
+      state.formBaseline.NIGHT_THERMAL_START = Math.round(num(kvMap.NIGHT_THERMAL_START, 2300));
+    }
+    if (kvMap.hasOwnProperty("NIGHT_THERMAL_END")) {
+      state.formBaseline.NIGHT_THERMAL_END = Math.round(num(kvMap.NIGHT_THERMAL_END, 700));
     }
     if (kvMap.hasOwnProperty("WARN_ZONE")) {
       syncFsRecoverMax(state.formBaseline.WARN_ZONE);
@@ -1668,6 +2007,12 @@
     }
     if (base.CELL_SERIES !== undefined && getSelectedCellSeries() !== base.CELL_SERIES) {
       return true;
+    }
+    if (base.NIGHT_THERMAL_START !== undefined && $("inNightStart")) {
+      if ($("inNightStart").value !== formatHhmm(base.NIGHT_THERMAL_START, 2300)) return true;
+    }
+    if (base.NIGHT_THERMAL_END !== undefined && $("inNightEnd")) {
+      if ($("inNightEnd").value !== formatHhmm(base.NIGHT_THERMAL_END, 700)) return true;
     }
     return false;
   }
@@ -2056,6 +2401,9 @@
     state.csvRawLines = csvLines;
     var filterKey = (state.filterEmptyCsv ? "F1:" : "F0:") + csvLines.join("\n");
     if (filterKey === lastCsvListKey) {
+      if (preferLatest && !userPinnedHistoryCsv && lastTopCsv && state.selectedCsv !== lastTopCsv) {
+        state.selectedCsv = lastTopCsv;
+      }
       updateCsvActionButtons(!!state.selectedCsv);
       markCsvSelected();
       return state.selectedCsv;
@@ -2064,21 +2412,23 @@
 
     var parsed = parseCsvListEntries(csvLines);
     var vis = parsed.visible;
-    var prevTop = lastTopCsv;
     var nextTop = vis.length > 0 ? vis[0].name : "";
     lastTopCsv = nextTop;
     if (vis.length > 0) {
       var keep = false;
-      var hasNewLatest = !!(nextTop && prevTop && nextTop !== prevTop);
-      if (state.selectedCsv && !(preferLatest && hasNewLatest)) {
+      if (state.selectedCsv && !(preferLatest && !userPinnedHistoryCsv)) {
         for (var k = 0; k < vis.length; k++) {
           if (vis[k].name === state.selectedCsv) { keep = true; break; }
         }
       }
-      if (!keep) state.selectedCsv = nextTop;
+      if (!keep) {
+        state.selectedCsv = nextTop;
+        userPinnedHistoryCsv = false;
+      }
       updateCsvActionButtons(true);
     } else {
       state.selectedCsv = "";
+      userPinnedHistoryCsv = false;
       updateCsvActionButtons(false);
       resetCsvUiEmpty(parsed.empty.length ? ("已过滤 " + parsed.empty.length + " 份 1 行空会话") : undefined);
     }
@@ -2086,7 +2436,9 @@
     return state.selectedCsv;
   }
 
-  async function loadDiag(includeCsvChart, preferLatest) {
+  async function loadDiag(includeCsvChart, preferLatest, opts) {
+    opts = opts || {};
+    var prevSel = state.selectedCsv;
     var res = await execAsync(sh("diag"));
     var kv = parseKV(res.out);
     if (!isCmdOk(res, kv)) {
@@ -2101,18 +2453,19 @@
     state.rawLogs = split.length > 1 ? split.slice(1).join("\n---BEGIN---\n") : "(暂无日志)";
     renderLogs();
     if (includeCsvChart) {
+      var needChart = !opts.skipSameCsv || !state.csvLoaded || firstCsv !== prevSel;
       state.csvLoaded = true;
-      if (firstCsv) {
+      if (firstCsv && needChart) {
         await loadCsvData(firstCsv);
       }
     }
     return true;
   }
 
-  function triggerLoadDiag(includeCsvChart, preferLatest) {
+  function triggerLoadDiag(includeCsvChart, preferLatest, opts) {
     if (state.csvLoading) return;
     state.csvLoading = true;
-    loadDiag(includeCsvChart, !!preferLatest).then(function (ok) {
+    loadDiag(includeCsvChart, !!preferLatest, opts).then(function (ok) {
       if (ok && includeCsvChart) state.csvLoaded = true;
       state.csvLoading = false;
       if (ok && !state.reconLoaded && !reconLoading) {
@@ -2154,7 +2507,7 @@
       var l = lines[i];
       if (!l) continue;
       if (f === "events") {
-        if (/ENGAGE|RE-ENGAGE|CAP |CV_ONLY|CV_UNLATCH|HIGH_SOC_GENTLE_RAMP|HIGH_TEMP_RELEASE|HIGH_TEMP_HOLD|HIGH_TEMP_BOOT_HOLD|HIGH_TEMP_RESUME|LOW_TEMP_RELEASE|LOW_TEMP_HOLD|LOW_TEMP_RESUME|HIGH_R_MODE|IR_DROP_HOLD|KERNEL_SAFETY|TFG_PROTECT|ADSP_VOOC_ASSIST|TIMER_RESET|TR_VERIFY|TR_LATCH|SVOOC_TR_VERIFY|SVOOC_TR_LATCH|PPS_FLOOR_RELIEF|TERMINATE|DONE_FULL_RESUME|WARM_HOOK|FULL_HOOK|LADDER_HOOK|LADDER_MV|PDO_HOOK|SVOOC_FULL_HOOK|SVOOC_WARM_HOOK|PLC_BYPASS|PLC_RESUME|SHELL_INJECT|BYPASS_FORCE_BUCK|BUS_DROP|DROP_RESET|DROP_DECAY|FAILSAFE|SOFT_CAP_LOCKED|HARD_RED|EMERG|PROTO_SWITCH|PROTO_LOST|UFCS_ENABLE|VOOC_ENABLE|PPS_ENABLE|ALL_PROTOCOLS_DISABLED|STOP_AND_CLEAR|CONTROLLER_PANIC|start /.test(l)) filtered.push(l);
+        if (/ENGAGE|RE-ENGAGE|CAP |CV_ONLY|CV_UNLATCH|HIGH_SOC_GENTLE_RAMP|HIGH_TEMP_RELEASE|HIGH_TEMP_HOLD|HIGH_TEMP_BOOT_HOLD|HIGH_TEMP_RESUME|LOW_TEMP_RELEASE|LOW_TEMP_HOLD|LOW_TEMP_RESUME|HIGH_R_MODE|IR_DROP_HOLD|KERNEL_SAFETY|TFG_PROTECT|ADSP_VOOC_ASSIST|TIMER_RESET|TR_VERIFY|TR_LATCH|SVOOC_TR_VERIFY|SVOOC_TR_LATCH|PPS_FLOOR_RELIEF|TERMINATE|DONE_FULL_RESUME|WARM_HOOK|FULL_HOOK|LADDER_HOOK|LADDER_MV|PDO_HOOK|SVOOC_FULL_HOOK|SVOOC_WARM_HOOK|PLC_BYPASS|PLC_RESUME|SHELL_INJECT|BYPASS_FORCE_BUCK|BUS_DROP|DROP_RESET|DROP_DECAY|FAILSAFE|SOFT_CAP_LOCKED|HARD_RED|EMERG|PROTO_SWITCH|PROTO_LOST|UFCS_ENABLE|VOOC_ENABLE|PPS_ENABLE|ALL_PROTOCOLS_DISABLED|NIGHT_THERMAL|THERMAL_ANCHOR|THERMAL_RECOVER|ADV_CAPTURE|STOP_AND_CLEAR|CONTROLLER_PANIC|start /.test(l)) filtered.push(l);
       } else if (f === "warn") {
         if (/FAILSAFE|SOFT_CAP_LOCKED|HARD_RED|EMERG|BUS_DROP|DROP_GATE|drop limit|HIGH_TEMP_RELEASE|HIGH_TEMP_HOLD|HIGH_TEMP_BOOT_HOLD|LOW_TEMP_RELEASE|LOW_TEMP_HOLD|HIGH_R_MODE|IR_DROP_HOLD|KERNEL_SAFETY|TFG_PROTECT|ADSP_VOOC_ASSIST_RELEASE|LADDER_HOOK_DEAD|ALL_PROTOCOLS_DISABLED|STOP_AND_CLEAR|CONTROLLER_PANIC|PANIC|FAIL|ERROR|MISSING|REPLUG|RELEASE_ALL|CLEANUP|PROTO_LOST|TR_LATCH|SVOOC_TR_LATCH|TIMER_RESET_GRACE_EXPIRED/.test(l)) filtered.push(l);
       } else {
@@ -2196,6 +2549,325 @@
     } finally {
       reconLoading = false;
     }
+  }
+
+  var advLoading = false;
+  var advPendingReload = false;
+  var advLastProtoKey = "";
+  var advLastSessionKey = "";
+  var advLoadedStatusSig = "";
+  var advInfoData = null;
+
+  function advSessionKey(d) {
+    if (!d) return "";
+    return [
+      String(d.WIRED_ONLINE || ""),
+      String(d.CHARGE_TYPE || "")
+    ].join("|");
+  }
+
+  function advStatusKey(d) {
+    if (!d) return "";
+    return [
+      String(d.WIRED_ONLINE || ""),
+      String(d.CHARGE_TYPE || ""),
+      String(d.ADV_SIG || ""),
+      String(d.ADAPTER_POWER || "")
+    ].join("|");
+  }
+
+  function syncAdvCardPlaceholder(d) {
+    if (!d) return;
+    if (d.WIRED_ONLINE === "1") {
+      var parts = [];
+      var pName = PROTO_MAP[d.CHARGE_TYPE];
+      if (pName && d.CHARGE_TYPE !== "0") parts.push(pName);
+      var livePw = num(d.ADAPTER_POWER, 0);
+      if (livePw > 0) parts.push(fmtMwToW(livePw));
+      setText("advCardSummary", parts.length ? (parts.join(" · ") + " · 读取中…") : "正在读取当前会话参数…");
+      setText("advCardMeta", "读取中");
+    } else {
+      setText("advCardSummary", "协议 · 适配器 · EMark · PDO · 路径阻抗");
+      setText("advCardMeta", "未插电");
+    }
+  }
+
+  function maybeSyncAdvInfo(force, statusObj) {
+    var d = statusObj || state.status;
+    var curKey = advStatusKey(d);
+    if (!curKey && !force) return;
+    if (!force && curKey === advLastProtoKey) return;
+    if (advLoading) {
+      advPendingReload = true;
+      return;
+    }
+    advLastProtoKey = curKey;
+    loadAdvInfo(false, false, d);
+  }
+
+  function syncAdvFromStatus(d) {
+    var sessKey = advSessionKey(d);
+    var pKey = advStatusKey(d);
+    if (sessKey !== advLastSessionKey) {
+      advLastSessionKey = sessKey;
+      advInfoData = null;
+      advLoadedStatusSig = "";
+      syncAdvCardPlaceholder(d);
+    }
+    if ((state.tab === "overview" || isMaskOpen("advBackdrop")) && pKey !== advLastProtoKey) {
+      maybeSyncAdvInfo(false, d);
+    }
+  }
+
+  function fmtMwToW(mw) {
+    var n = num(mw, 0);
+    return n > 0 ? ((n / 1000).toFixed(n % 1000 === 0 ? 0 : 1) + " W") : "—";
+  }
+
+  function resolveAdvPowerMw(kv) {
+    var live = num(kv.LIVE_ADAPTER_POWER_MW, 0);
+    var cap = num(kv.ADAPTER_POWER_MW, 0);
+    if (kv.ONLINE === "1" && live > 0) return live;
+    return cap || live;
+  }
+
+  function makeAdvKvGrid(items) {
+    var grid = document.createElement("div");
+    grid.className = "kv-grid";
+    for (var i = 0; i < items.length; i++) {
+      var cell = document.createElement("div");
+      cell.className = "kv-cell" + (items[i][2] ? " kv-span" : "");
+      var k = document.createElement("span");
+      k.textContent = items[i][0];
+      var v = document.createElement("b");
+      v.textContent = items[i][1] || "—";
+      cell.appendChild(k);
+      cell.appendChild(v);
+      grid.appendChild(cell);
+    }
+    return grid;
+  }
+
+  function makeAdvSecTitle(text) {
+    var el = document.createElement("div");
+    el.className = "adv-sec-title";
+    el.textContent = text;
+    return el;
+  }
+
+  function makeAdvListBox(lines) {
+    var box = document.createElement("div");
+    box.className = "adv-list-box";
+    if (!lines || !lines.length) {
+      box.textContent = "当前会话暂无记录";
+      return box;
+    }
+    for (var i = 0; i < lines.length; i++) {
+      var row = document.createElement("div");
+      row.textContent = lines[i];
+      box.appendChild(row);
+    }
+    return box;
+  }
+
+  function splitPipe(s) {
+    return String(s || "").split("|").map(function (x) { return x.trim(); }).filter(Boolean);
+  }
+
+  function updateAdvCardSummary(kv) {
+    if (!kv) return;
+    var parts = [];
+    if (kv.ADAPTER_T && kv.ADAPTER_T !== "dcp") parts.push(kv.ADAPTER_T);
+    else if (kv.USB_REAL_TYPE) parts.push(kv.USB_REAL_TYPE);
+    else if (kv.ONLINE === "1") parts.push(PROTO_MAP[kv.CHARGE_TYPE] || "已连接");
+    var adpPw = resolveAdvPowerMw(kv);
+    if (adpPw > 0) parts.push(fmtMwToW(adpPw));
+    if (kv.EMARK_CABLE_TYPE) {
+      parts.push("EMark " + kv.EMARK_CABLE_TYPE + (num(kv.EMARK_CURR_MAX_MA, 0) > 0 ? " " + (num(kv.EMARK_CURR_MAX_MA, 0) / 1000).toFixed(1).replace(/\.0$/, "") + "A" : ""));
+    } else if (num(kv.EMARK_POWER_MW, 0) > 0) {
+      parts.push("EMark " + fmtMwToW(kv.EMARK_POWER_MW));
+    }
+    if (kv.MOS_R_MOHM) parts.push("MOS " + kv.MOS_R_MOHM + "mΩ");
+    else if (kv.INPUT_R_MOHM) parts.push("路径 " + kv.INPUT_R_MOHM + "mΩ");
+    setText("advCardSummary", parts.length ? parts.join(" · ") : "协议 · 适配器 · EMark · PDO · 路径阻抗");
+    setText("advCardMeta", kv.CAPTURED === "1" ? "已采集" : (kv.ONLINE === "1" ? "仅节点" : "未插电"));
+  }
+
+  function renderAdvSheet(kv) {
+    var body = $("advSheetBody");
+    if (!body) return;
+    var badge = $("advCaptureBadge");
+    if (badge) {
+      if (kv.CAPTURED === "1") {
+        badge.className = "mini-tag green";
+        badge.textContent = "已捕获握手日志";
+      } else if (kv.ONLINE === "1") {
+        badge.className = "mini-tag gray";
+        badge.textContent = "未捕获握手日志";
+      } else {
+        badge.className = "mini-tag gray";
+        badge.textContent = "未接入电源";
+      }
+    }
+    var subText;
+    if (kv.CAPTURED === "1") {
+      var ktMs = num(kv.PLUG_KTIME_MS, 0);
+      var ktLabel = ktMs > 0 ? ("ktime " + (ktMs / 1000).toFixed(1) + "s") : "冷启全窗匹配";
+      subText = "会话 ID " + (kv.SESSION_ID || "—") + " · " + ktLabel + " · 含实时节点";
+    } else if (kv.ONLINE === "1") {
+      subText = "可点「重新采集」尝试读取本次会话 dmesg";
+    } else {
+      subText = "插上充电器后自动采集（部分节点含未插线内核残留）";
+    }
+    setText("advSheetSub", subText);
+
+    var isOnline = kv.ONLINE === "1";
+    var frag = document.createDocumentFragment();
+    var pMap = PROTO_MAP[kv.CHARGE_TYPE] || ("type=" + (kv.CHARGE_TYPE || "0"));
+    var protoItems = [
+      ["实时协议", pMap + (kv.USB_REAL_TYPE ? " (" + kv.USB_REAL_TYPE + ")" : "")],
+      ["protocol / fast", (kv.PROTOCOL_TYPE || "—") + " / " + (kv.FAST_CHG_TYPE || "—")],
+      ["VBUS / IBAT", (kv.VBUS_MV || "0") + " mV / " + (kv.IBAT_RAW_MA || "0") + " mA"],
+      ["CPA / PPS 功率", fmtMwToW(kv.LIVE_CPA_POWER_MW) + " / " + fmtMwToW(kv.LIVE_PPS_POWER_MW)]
+    ];
+    frag.appendChild(makeAdvSecTitle("协议与实时供电"));
+    frag.appendChild(makeAdvKvGrid(protoItems));
+
+    var adpId = kv.ADAPTER_ID || (kv.BLOG_ADAPTER_ID ? (kv.BLOG_ADAPTER_ID + (isOnline ? "" : " (未插线残留)")) : "—");
+    var sid = kv.CUR_SID || (kv.BLOG_VOOC_SID ? (kv.BLOG_VOOC_SID + (isOnline ? "" : " (未插线残留)")) : "—");
+    var matchTxt = kv.MATCH_POWER === "1" ? "是 (原厂匹配)" : (kv.MATCH_POWER === "0" ? "否 (非匹配/三方)" : "—");
+    frag.appendChild(makeAdvSecTitle("适配器信息"));
+    var livePw = num(kv.LIVE_ADAPTER_POWER_MW, 0);
+    var capPw = num(kv.ADAPTER_POWER_MW, 0);
+    var pwTxt = fmtMwToW(resolveAdvPowerMw(kv));
+    if (isOnline && livePw > 0 && capPw > 0 && capPw !== livePw) {
+      pwTxt += " (握手快照 " + fmtMwToW(capPw) + ")";
+    }
+    frag.appendChild(makeAdvKvGrid([
+      ["生态类型 (adapter_t)", kv.ADAPTER_T || "—"],
+      ["适配器 ID", adpId],
+      ["VOOC / CPA SID", sid],
+      ["额定功率 / 匹配", pwTxt + " · " + matchTxt]
+    ]));
+
+    var emarkMax = (num(kv.EMARK_CURR_MAX_MA, 0) > 0 || num(kv.EMARK_VOL_MAX_MV, 0) > 0)
+      ? ((num(kv.EMARK_CURR_MAX_MA, 0) / 1000).toFixed(2).replace(/\.?0+$/, "") + "A / " + (num(kv.EMARK_VOL_MAX_MV, 0) / 1000).toFixed(1).replace(/\.0$/, "") + "V")
+      : "—";
+    var ccTxt = kv.CC_ORIENTATION === "1" ? "CC1" : (kv.CC_ORIENTATION === "2" ? "CC2" : (kv.CC_ORIENTATION || "—"));
+    var ufcsVoters = splitPipe(kv.UFCS_VOTERS);
+    var ppsVoters = splitPipe(kv.PPS_VOTERS);
+    var voterLines = ufcsVoters.map(function (x) { return "UFCS " + x; }).concat(ppsVoters.map(function (x) { return "PPS " + x; }));
+    frag.appendChild(makeAdvSecTitle("线材与 EMark"));
+    frag.appendChild(makeAdvKvGrid([
+      ["EMark 线材类型", kv.EMARK_CABLE_TYPE || "无/未输出"],
+      ["硬件版本 / 功率", (kv.EMARK_HW_VER || "—") + " / " + fmtMwToW(kv.EMARK_POWER_MW)],
+      ["EMark 规格", emarkMax],
+      ["CC 方向 / Type-C 合规", ccTxt + " / " + (kv.TYPEC_COMPLIANT || "—")],
+      ["EMark 原始码", kv.EMARK_RAW || "—", true]
+    ]));
+    if (voterLines.length) {
+      var vTitle = makeAdvSecTitle(isOnline ? "内核线材与适配器投票上限" : "内核线材与适配器投票上限（未插线残留值）");
+      frag.appendChild(vTitle);
+      frag.appendChild(makeAdvListBox(voterLines));
+    }
+
+    var pdoLines = [];
+    var isSvooc = kv.CHARGE_TYPE === "14" || kv.ADAPTER_T === "svooc";
+    if (isSvooc) {
+      pdoLines.push("SVOOC 私有协议无 PDO/APDO 档位（仅通过 SID 与额定功率协商）");
+    }
+    var uPdos = splitPipe(kv.UFCS_PDOS);
+    for (var ui = 0; ui < uPdos.length; ui++) pdoLines.push("UFCS " + uPdos[ui]);
+    if (kv.PPS_PDO_ACTIVE) pdoLines.push("PPS 当前 " + kv.PPS_PDO_ACTIVE);
+    var pPdos = splitPipe(kv.PPS_PDOS);
+    for (var pi = 0; pi < pPdos.length; pi++) pdoLines.push("PPS 档位 (" + pPdos[pi] + ")");
+    var pdCaps = splitPipe(kv.PD_SOURCE_CAPS);
+    for (var di = 0; di < pdCaps.length; di++) {
+      pdoLines.push((isSvooc ? "PD 基础兜底 " : "PD ") + pdCaps[di]);
+    }
+    frag.appendChild(makeAdvSecTitle("PDO / APDO 档位"));
+    frag.appendChild(makeAdvListBox(pdoLines));
+
+    var mosTxt = kv.MOS_R_MOHM
+      ? (kv.MOS_R_MOHM + " mΩ (n=" + (kv.MOS_R_SAMPLES || 0) + ", iin≈" + (kv.MOS_R_LAST_IIN || 0) + "mA)")
+      : "—";
+    var inpTxt = kv.INPUT_R_MOHM
+      ? (kv.INPUT_R_MOHM + " mΩ (n=" + (kv.INPUT_R_SAMPLES || 0) + ", iin≈" + (kv.INPUT_R_LAST_IIN || 0) + "mA)")
+      : "—";
+    var battR = kv.BATT_RESISTANCE_RAW ? (kv.BATT_RESISTANCE_RAW + " (sysfs 原始值)") : "—";
+    frag.appendChild(makeAdvSecTitle("阻抗口径（严格区分路径阻抗与电芯内阻）"));
+    frag.appendChild(makeAdvKvGrid([
+      ["UFCS MOS 节点阻抗", mosTxt],
+      ["输入路径阻抗", inpTxt],
+      ["电芯内阻 (battery/resistance)", battR, true]
+    ]));
+    var note = document.createElement("div");
+    note.className = "adv-note";
+    note.textContent = "说明：MOS/输入路径阻抗包含线缆、接口与电路路径损耗，已过滤 iin < 1800mA 起步噪声并取中位数，不等于纯数据线电阻。";
+    frag.appendChild(note);
+
+    body.replaceChildren(frag);
+  }
+
+  async function loadAdvInfo(forceRefresh, showToast, reqStatus) {
+    if (advLoading) {
+      if (!forceRefresh) advPendingReload = true;
+      return;
+    }
+    var reqKey = advStatusKey(reqStatus || state.status);
+    advLoading = true;
+    try {
+      var res = await execAsync(sh(forceRefresh ? "adv_info refresh" : "adv_info"));
+      var kv = parseKV(res.out);
+      var curKey = advStatusKey(state.status);
+      if (!forceRefresh && reqKey && curKey && curKey !== reqKey) {
+        advPendingReload = true;
+        return;
+      }
+      if (isCmdOk(res, kv)) {
+        advInfoData = kv;
+        advLoadedStatusSig = curKey;
+        advLastProtoKey = curKey;
+        advLastSessionKey = advSessionKey(state.status);
+        updateAdvCardSummary(kv);
+        if (isMaskOpen("advBackdrop")) renderAdvSheet(kv);
+        if (showToast) {
+          if (kv.ADV_REFRESH_MISS === "1") {
+            toast(kv.CAPTURED === "1" ? "当前 dmesg 已无握手记录，保留上次缓存" : "当前 dmesg 暂无握手记录");
+          } else {
+            toast(kv.CAPTURED === "1" ? "高级参数已刷新" : "已刷新实时节点（暂无握手缓存）");
+          }
+        }
+      } else {
+        advLastProtoKey = "";
+        if (showToast) toast(formatCmdError(res, kv, "读取高级参数失败"));
+      }
+    } finally {
+      advLoading = false;
+      if (advPendingReload) {
+        advPendingReload = false;
+        if (state.tab === "overview" || isMaskOpen("advBackdrop")) {
+          maybeSyncAdvInfo(false);
+        }
+      }
+    }
+  }
+
+  function openAdvSheet() {
+    if ($("openAdvInfoBtn")) $("openAdvInfoBtn").setAttribute("aria-expanded", "true");
+    openSheetMask("advBackdrop", "advSheet");
+    var curSig = advStatusKey(state.status);
+    if (advInfoData && (!curSig || advLoadedStatusSig === curSig)) {
+      renderAdvSheet(advInfoData);
+    } else if ($("advSheetBody")) {
+      setText("advSheetSub", "正在读取当前会话参数…");
+      $("advSheetBody").replaceChildren();
+    }
+    loadAdvInfo(false, false, state.status);
+  }
+  function closeAdvSheet() {
+    closeSheetMask("advBackdrop", "advSheet");
+    if ($("openAdvInfoBtn")) $("openAdvInfoBtn").setAttribute("aria-expanded", "false");
   }
 
   function openReconSheet() {
@@ -2693,10 +3365,116 @@
     }
   }
 
-  async function loadCsvData(filename) {
+  function isActiveChargePhase(ph) {
+    return ph === "engaged" || ph === "cv_only" || ph === "hard_red" ||
+      ph === "emerg" || ph === "adsp_assist" || ph === "waiting_hv";
+  }
+
+  function isFollowingLatestCsv() {
+    if (!state.selectedCsv) return true;
+    return !userPinnedHistoryCsv;
+  }
+
+  function scheduleEndedCsvRefresh() {
+    pendingEndedCsvRefresh = true;
+    if (csvDoneRefreshTimer) clearTimeout(csvDoneRefreshTimer);
+    csvDoneRefreshTimer = setTimeout(function () {
+      csvDoneRefreshTimer = null;
+      if (!pendingEndedCsvRefresh) return;
+      if (document.hidden || state.tab !== "overview" || csvScrubbing || state.busy ||
+          isMaskOpen("csvModalBackdrop") || isMaskOpen("csvSheet")) {
+        return;
+      }
+      if (!isFollowingLatestCsv()) return;
+      pendingEndedCsvRefresh = false;
+      lastCsvRefreshMs = Date.now();
+      triggerLoadDiag(true, true);
+    }, 1500);
+  }
+
+  function maybeRefreshLiveCsv(d) {
+    var curActiveCsv = isValidCsvName(d.ACTIVE_CSV || "") ? String(d.ACTIVE_CSV) : "";
+    var curPhase = String(d.CTL_PHASE || "");
+    var curOnline = String(d.WIRED_ONLINE || "");
+    var wasCharging = lastActiveCsv !== "" || isActiveChargePhase(lastCtlPhase);
+    var nowEnded = (lastActiveCsv !== "" && curActiveCsv === "") ||
+      (isActiveChargePhase(lastCtlPhase) && !isActiveChargePhase(curPhase)) ||
+      (wasCharging && lastWiredOnline === "1" && curOnline !== "1");
+    var startedNewCsv = !!(curActiveCsv && curActiveCsv !== lastActiveCsv);
+
+    lastActiveCsv = curActiveCsv;
+    lastCtlPhase = curPhase;
+    lastWiredOnline = curOnline;
+
+    if (wasCharging && nowEnded) {
+      scheduleEndedCsvRefresh();
+      return;
+    }
+
+    if (document.hidden || state.tab !== "overview" || csvScrubbing || state.busy ||
+        state.csvLoading || liveCsvRefreshing || isMaskOpen("csvModalBackdrop") || isMaskOpen("csvSheet")) {
+      return;
+    }
+
+    if (pendingEndedCsvRefresh && !curActiveCsv && isFollowingLatestCsv()) {
+      pendingEndedCsvRefresh = false;
+      lastCsvRefreshMs = Date.now();
+      triggerLoadDiag(true, true);
+      return;
+    }
+
+    if (!curActiveCsv) return;
+
+    if (startedNewCsv) {
+      pendingEndedCsvRefresh = false;
+      if (csvDoneRefreshTimer) { clearTimeout(csvDoneRefreshTimer); csvDoneRefreshTimer = null; }
+      if (!userPinnedHistoryCsv) {
+        lastCsvRefreshMs = Date.now();
+        triggerLoadDiag(true, true, { skipSameCsv: true });
+      }
+      return;
+    }
+
+    if (!isFollowingLatestCsv()) return;
+    var inPicker = false;
+    var visibleReady = false;
+    for (var i = 0; i < state.csvRawLines.length; i++) {
+      var line = state.csvRawLines[i];
+      if (line.indexOf("CSV=" + curActiveCsv + "|") === 0) {
+        inPicker = true;
+        var lp = line.split("|");
+        visibleReady = !state.filterEmptyCsv || (lp.length >= 2 && num(lp[1], 0) > 1);
+        break;
+      }
+    }
+    var waitingNewVisible = curActiveCsv !== state.selectedCsv || !inPicker || !visibleReady;
+    var now = Date.now();
+    var minGap = waitingNewVisible ? LIVE_CSV_WAIT_MS : LIVE_CSV_REFRESH_MS;
+    if (now - lastCsvRefreshMs < minGap) return;
+
+    lastCsvRefreshMs = now;
+    if (waitingNewVisible) {
+      triggerLoadDiag(true, true, { skipSameCsv: true });
+      return;
+    }
+    liveCsvRefreshing = true;
+    var p = loadCsvData(curActiveCsv, { silent: true });
+    p.then(function (ok) {
+      liveCsvRefreshing = false;
+      if (!ok) {
+        triggerLoadDiag(true, true);
+      }
+    }, function () {
+      liveCsvRefreshing = false;
+    });
+  }
+
+  async function loadCsvData(filename, opts) {
+    opts = opts || {};
+    var silent = !!opts.silent;
     if (!filename) return false;
     if (!isValidCsvName(filename)) {
-      toast("无效的记录文件名");
+      if (!silent) toast("无效的记录文件名");
       return false;
     }
     var myGen = ++csvLoadGen;
@@ -2704,10 +3482,13 @@
     if (myGen !== csvLoadGen) return false;
     var kv = parseKV(res.out);
     if (!isCmdOk(res, kv)) {
-      resetCsvUiEmpty("读取充电记录失败");
-      toast(formatCmdError(res, kv, "读取充电记录失败"));
+      if (!silent) {
+        resetCsvUiEmpty("读取充电记录失败");
+        toast(formatCmdError(res, kv, "读取充电记录失败"));
+      }
       return false;
     }
+    if (silent && csvScrubbing) return false;
 
     var protoLabel = PROTO_MAP[kv.PROTO] || (kv.PROTO || "—");
     var statsHost = $("csvStats");
@@ -2732,7 +3513,7 @@
     state.csvDetail = { file: filename, kv: kv, points: points };
     state.csvPoints = points;
     renderCsvChart(points);
-    if (isMaskOpen("csvModalBackdrop")) {
+    if (!silent && isMaskOpen("csvModalBackdrop")) {
       openCsvModal();
     }
     return true;
@@ -2853,6 +3634,7 @@
     }
     state.tab = tab;
     if (tab === "overview") {
+      maybeSyncAdvInfo(false);
       if (!state.csvLoaded) {
         triggerLoadDiag(true);
       }
@@ -3011,11 +3793,13 @@
       if (state.busy || refreshing) return;
       refreshing = true;
       try {
+        userPinnedHistoryCsv = false;
         var includeChart = state.tab === "overview" || state.tab === "diag";
         await Promise.all([
           loadStatus(true),
           loadDiag(includeChart, true)
         ]);
+        if (state.tab === "overview") maybeSyncAdvInfo(true);
         toast("已刷新");
       } finally {
         refreshing = false;
@@ -3064,6 +3848,7 @@
     onEl("voocSwitch", "click", function () { handleProtoSwitchClick("voocSwitch"); });
     onEl("ppsSwitch", "click", function () { handleProtoSwitchClick("ppsSwitch"); });
     onEl("timerResetSwitch", "click", function () { togglePendingSwitch("timerResetSwitch"); });
+    onEl("nightThermalSwitch", "click", function () { togglePendingSwitch("nightThermalSwitch"); });
     onEl("shellInjectSwitch", "click", function () {
       if (!state.status || state.status.CAPS_SHELL_INJECT === "0" || state.status.SHELL_INJECT_NODE_OK === "0") return;
       togglePendingSwitch("shellInjectSwitch");
@@ -3188,7 +3973,7 @@
 
     onEl("resetConfBtn", "click", function () {
       if (state.busy) return;
-      openModal("恢复默认配置", "将把 cvchg.conf 重置为默认参数（智能温控 45.0°C + UFCS/VOOC/PPS 全开）。确认重置？", function () {
+      openModal("恢复默认配置", "将把 cvchg.conf 重置为默认参数（日常温控 45.0°C、夜间温控关闭 + UFCS/VOOC/PPS 全开）。确认重置？", function () {
         enqueueMutation(async function () {
           setBusy(true);
           mutationGen++;
@@ -3267,6 +4052,24 @@
       var csBase = base.CELL_SERIES !== undefined ? base.CELL_SERIES : 0;
       if (csCur !== csBase) {
         pairs.push("CELL_SERIES=" + csCur);
+      }
+
+      var nStart = parseHhmmInput("inNightStart", "夜间开始时间");
+      var nEnd = parseHhmmInput("inNightEnd", "夜间结束时间");
+      if (nStart === null || nEnd === null) return;
+      vals.NIGHT_THERMAL_START = nStart;
+      vals.NIGHT_THERMAL_END = nEnd;
+      if (base.NIGHT_THERMAL_START === undefined || nStart !== base.NIGHT_THERMAL_START) {
+        pairs.push("NIGHT_THERMAL_START=" + nStart);
+      }
+      if (base.NIGHT_THERMAL_END === undefined || nEnd !== base.NIGHT_THERMAL_END) {
+        pairs.push("NIGHT_THERMAL_END=" + nEnd);
+      }
+      var touchedNightWin = (base.NIGHT_THERMAL_START === undefined || nStart !== base.NIGHT_THERMAL_START)
+        || (base.NIGHT_THERMAL_END === undefined || nEnd !== base.NIGHT_THERMAL_END);
+      if (nStart === nEnd && (vals.NIGHT_THERMAL_ENABLE === 1 || touchedNightWin)) {
+        toast("夜间温控开始时间与结束时间不能相同");
+        return;
       }
 
       if (vals.UFCS_ENABLE === 0 && vals.VOOC_ENABLE === 0 && vals.PPS_ENABLE === 0) {
@@ -3360,6 +4163,7 @@
       if (optBtn) {
         var v = optBtn.getAttribute("data-v");
         state.selectedCsv = v || "";
+        userPinnedHistoryCsv = !!(state.selectedCsv && state.selectedCsv !== lastTopCsv && state.selectedCsv !== lastActiveCsv);
         markCsvSelected();
         closeCsvSheet();
         loadCsvData(v);
@@ -3380,6 +4184,7 @@
       var prevSel = state.selectedCsv;
       lastCsvListKey = null;
       var nextSel = renderCsvSelectFromLines(state.csvRawLines);
+      userPinnedHistoryCsv = !!(nextSel && nextSel !== lastTopCsv && nextSel !== lastActiveCsv);
       if (nextSel && nextSel !== prevSel) {
         loadCsvData(nextSel);
       }
@@ -3565,6 +4370,16 @@
       );
     });
 
+    onEl("openAdvInfoBtn", "click", openAdvSheet);
+    onEl("advCloseBtn", "click", closeAdvSheet);
+    onEl("advBackdrop", "click", function (e) {
+      if (e.target === $("advBackdrop")) closeAdvSheet();
+    });
+    onEl("reloadAdvBtn", "click", function () {
+      if (advLoading) return;
+      loadAdvInfo(true, true);
+    });
+
     onEl("openReconBtn", "click", openReconSheet);
     onEl("reconCloseBtn", "click", closeReconSheet);
     onEl("reconBackdrop", "click", function (e) {
@@ -3645,9 +4460,94 @@
       }
     });
 
+    // COUI 24 小时制滚轮时间选择器绑定（替代 WebView 原生时钟）
+    var bindTimeTrigger = function (id, title) {
+      var el = $(id);
+      if (!el) return;
+      el.addEventListener("click", function (e) {
+        e.preventDefault();
+        el.blur();
+        openTimePicker(id, title);
+      });
+      el.addEventListener("keydown", function (e) {
+        if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault();
+          el.blur();
+          openTimePicker(id, title);
+        }
+      });
+    };
+    bindTimeTrigger("inNightStart", "夜间开始时间");
+    bindTimeTrigger("inNightEnd", "夜间结束时间");
+    onEl("timePickerOkBtn", "click", confirmTimePicker);
+    onEl("timePickerCancelBtn", "click", closeTimePicker);
+    onEl("timePickerBackdrop", "click", function (e) {
+      if (e.target === $("timePickerBackdrop")) closeTimePicker();
+    });
+    onEl("timePickerPresets", "click", function (e) {
+      var btn = e.target.closest ? e.target.closest(".chip-btn") : null;
+      if (!btn) return;
+      var m = /^(\d{2}):(\d{2})$/.exec(btn.getAttribute("data-time") || "");
+      if (m) scrollTimePickerTo(Number(m[1]), Number(m[2]), true);
+    });
+    var bindTpWheel = function (colId, count, kind) {
+      var col = $(colId);
+      if (!col) return;
+      var onStart = function (e) {
+        if (e && e.pointerType === "touch") return;
+        tpTouching[kind] = true;
+        tpTargetVal[kind] = null;
+        if (tpRecenterTimers[kind]) { clearTimeout(tpRecenterTimers[kind]); tpRecenterTimers[kind] = 0; }
+      };
+      var onEnd = function (e) {
+        if (e && e.pointerType === "touch") return;
+        if (!tpTouching[kind]) return;
+        tpTouching[kind] = false;
+        scheduleTpRecenter(colId, count, kind);
+      };
+      col.addEventListener("touchstart", onStart, { passive: true });
+      col.addEventListener("pointerdown", onStart, { passive: true });
+      col.addEventListener("touchend", onEnd, { passive: true });
+      col.addEventListener("touchcancel", onEnd, { passive: true });
+      col.addEventListener("pointerup", onEnd, { passive: true });
+      col.addEventListener("pointercancel", onEnd, { passive: true });
+      col.addEventListener("scroll", function () {
+        scheduleTpRecenter(colId, count, kind);
+        if (tpScrollRaf) return;
+        tpScrollRaf = requestAnimationFrame(function () {
+          tpScrollRaf = 0;
+          syncTimePickerFromScroll();
+        });
+      }, { passive: true });
+      col.addEventListener("scrollend", function () {
+        tpTargetVal[kind] = null;
+        recenterTpColIfNeeded(colId, count, kind);
+        syncTimePickerFromScroll();
+      }, { passive: true });
+      col.addEventListener("click", function (e) {
+        var it = e.target.closest ? e.target.closest(".tp-item") : null;
+        if (!it) return;
+        var idx = Number(it.getAttribute("data-idx"));
+        var val = Number(it.getAttribute("data-val"));
+        if (!isFinite(idx) || !isFinite(val)) return;
+        // Commit clicked target immediately so fast OK taps during smooth scroll keep exact value.
+        tpTargetVal[kind] = val;
+        if (kind === "h") tpHour = val;
+        else tpMin = val;
+        updateTimePickerUI();
+        if (col.scrollTo) col.scrollTo({ top: idx * TP_ITEM_H, behavior: "smooth" });
+        else col.scrollTop = idx * TP_ITEM_H;
+        scheduleTpRecenter(colId, count, kind);
+      });
+    };
+    bindTpWheel("timePickerHourCol", 24, "h");
+    bindTpWheel("timePickerMinCol", 60, "m");
+
     // COUI 底部弹窗下拉手势关闭
     bindSheetDragDismiss("modalDragZone", "modalSheet", "modalBackdrop", closeModal);
+    bindSheetDragDismiss("timePickerDragZone", "timePickerSheet", "timePickerBackdrop", closeTimePicker);
     bindSheetDragDismiss("csvSheetDragZone", "csvSheetPanel", "csvSheet", closeCsvSheet);
+    bindSheetDragDismiss("advDragZone", "advSheet", "advBackdrop", closeAdvSheet);
     bindSheetDragDismiss("csvModalDragZone", "csvModalSheet", "csvModalBackdrop", closeCsvModal);
     bindSheetDragDismiss("reconDragZone", "reconSheet", "reconBackdrop", closeReconSheet);
     bindSheetDragDismiss("logDragZone", "logSheet", "logBackdrop", closeLogSheet);
@@ -3665,6 +4565,7 @@
   document.addEventListener("visibilitychange", function () {
     if (!document.hidden && !state.busy && !csvScrubbing) {
       loadStatus(false);
+      if (state.tab === "overview" || isMaskOpen("advBackdrop")) maybeSyncAdvInfo(false);
       if ((state.tab === "overview" || state.tab === "diag") && !isMaskOpen("csvModalBackdrop")) {
         triggerLoadDiag(true, true);
       }

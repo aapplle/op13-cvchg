@@ -149,6 +149,8 @@ pub struct TickObs {
     pub ht_hold_exists: bool,
     pub kernel_safety: KernelSafetyParseResult,
     pub health: Option<HealthSample>,
+    /// Pre-evaluated night thermal window flag (computed by shell from locked local wall-clock).
+    pub night_active: bool,
 }
 
 impl Default for TickObs {
@@ -170,6 +172,7 @@ impl Default for TickObs {
             ht_hold_exists: false,
             kernel_safety: KernelSafetyParseResult::default(),
             health: None,
+            night_active: false,
         }
     }
 }
@@ -373,6 +376,8 @@ pub struct ActiveSession {
     pub last_timer_reset_ms: u64,
     /// Active post-`TIMER_RESET` recovery/hold verifier (auto-dropped on any exit or protocol switch).
     pub tr_verify: Option<TrVerify>,
+    /// Multi-tick recovery window `(prev_tgt, expires_ms)` armed when thermal target rises in `CvOnly`.
+    pub pending_thermal_recover: Option<(i64, u64)>,
     pub failsafe_hits: i64,
     pub failsafe_since_ms: u64,
     pub failsafe_last_hit_ms: u64,
@@ -407,6 +412,7 @@ impl ActiveSession {
             gate_log_ms: 0,
             last_timer_reset_ms: now_ms,
             tr_verify: None,
+            pending_thermal_recover: None,
             failsafe_hits: 0,
             failsafe_since_ms: 0,
             failsafe_last_hit_ms: 0,
@@ -448,6 +454,7 @@ pub struct SessionMemory {
     pub thermal: ThermalState,
     pub tfg_guard: TfgGuardState,
     pub shell_gate_active: bool,
+    pub night_active: bool,
     pub dropped_to_5v: bool,
     pub drop_count: i64,
     pub last_drop_ms: u64,
@@ -1090,6 +1097,139 @@ impl ControlEngine {
         }
     }
 
+    fn adjust_thermal_for_target_change(
+        &mut self,
+        eff_tgt: i64,
+        now_ms: u64,
+        ev: &mut Vec<TickEvent>,
+    ) {
+        let Some(prev_tgt) = self.session.thermal.last_target else {
+            return;
+        };
+        if !self.session.thermal.init || self.batt.discharging {
+            return;
+        }
+        let target_dropped = eff_tgt < prev_tgt;
+        let target_raised = eff_tgt > prev_tgt;
+        let eff_cap = self.effective_cap_ma();
+        let floor = self.cfg.derate_floor_ma;
+        let ibus = self.ibat_ibus();
+        let temp = self.batt.batt_temp;
+        let vbat = self.batt.vbat_mv;
+        let (cv_only, last_target, last_win, no_ovp_lock, prev_pending) = {
+            let Some(a) = self.active() else { return };
+            (
+                a.cv_stage.is_cv_only(),
+                a.target.0,
+                a.last_win_voter,
+                !a.pid.ratchet.locked
+                    && a.pid.ratchet.cap.is_none()
+                    && !a.pid.ir_drop_hold
+                    && a.failsafe_hits == 0,
+                a.pending_thermal_recover,
+            )
+        };
+        let thermal_limited = last_win == Some(VoteSource::Thermal)
+            || self.session.thermal.ith_cur <= last_target + 50;
+
+        // Target dropped: immediately anchor unused headroom to live current (protecting screen-on
+        // or heavy background-load shunt dips so we never slash to an instantaneous load valley).
+        if target_dropped {
+            if let Some(a) = self.active_mut() {
+                a.pending_thermal_recover = None;
+            }
+            if temp >= eff_tgt {
+                let anchor_ma =
+                    if ibus.0 <= 0 || (self.batt.led_on && ibus.0 < last_target) || ibus.0 < last_target / 2 {
+                        last_target
+                    } else {
+                        ibus.0.min(last_target)
+                    };
+                if let Some(prev_ith) =
+                    self.session
+                        .thermal
+                        .anchor_for_drop(crate::control::thermal::ThermalAnchorReq {
+                            temp: Temp01C(temp),
+                            target: Temp01C(eff_tgt),
+                            live_ma: BusMa(anchor_ma),
+                            floor: BusMa(floor),
+                            cap: BusMa(eff_cap),
+                            min_temp_margin: 0,
+                            min_drop_ma: 1,
+                        })
+                {
+                    Self::log(
+                        ev,
+                        format!(
+                            "THERMAL_ANCHOR {}->{}mA (t={} >= tgt={} prev_tgt={})",
+                            prev_ith, self.session.thermal.ith_cur, temp, eff_tgt, prev_tgt
+                        ),
+                    );
+                }
+            }
+            return;
+        }
+
+        // Steady CV without a target drop: only trim genuinely stale headroom once strictly past
+        // the +0.2°C deadband, and anchor strictly to `last_target` (never instantaneous `ibus`)
+        // so screen-off background load dips can never cause an irreversible ratchet collapse.
+        if !target_raised && cv_only && temp >= eff_tgt + 2 {
+            if let Some(prev_ith) =
+                self.session
+                    .thermal
+                    .anchor_for_drop(crate::control::thermal::ThermalAnchorReq {
+                        temp: Temp01C(temp),
+                        target: Temp01C(eff_tgt),
+                        live_ma: BusMa(last_target),
+                        floor: BusMa(floor),
+                        cap: BusMa(eff_cap),
+                        min_temp_margin: 2,
+                        min_drop_ma: 300,
+                    })
+            {
+                Self::log(
+                    ev,
+                    format!(
+                        "THERMAL_ANCHOR {}->{}mA (stale CV headroom t={} >= tgt={}+2)",
+                        prev_ith, self.session.thermal.ith_cur, temp, eff_tgt
+                    ),
+                );
+            }
+        }
+
+        // Target raised (e.g. night -> day): arm a 30s multi-tick recovery window when current was
+        // depressed solely by thermal limiting (no OVP ratchet/failsafe lock) so a transient 1mV
+        // bump at `stop` on the exact transition tick does not strand charging at the floor.
+        let mut pending = prev_pending;
+        if target_raised && cv_only && no_ovp_lock && thermal_limited {
+            pending = Some((prev_tgt, now_ms.saturating_add(30_000)));
+        }
+        if let Some((from_tgt, expires_ms)) = pending {
+            let expired = now_ms > expires_ms;
+            let cancel = !cv_only || !no_ovp_lock || !thermal_limited || temp >= eff_tgt - 5 || expired;
+            if cancel {
+                if let Some(a) = self.active_mut() {
+                    a.pending_thermal_recover = None;
+                }
+            } else if vbat < self.eff.setpoint - 30 && vbat < self.eff.stop {
+                if let Some(a) = self.active_mut() {
+                    a.pending_thermal_recover = None;
+                    a.cv_stage = CvStage::HighSocGentleRamp;
+                    a.pid.freeze_raise = false;
+                }
+                Self::log(
+                    ev,
+                    format!(
+                        "THERMAL_RECOVER tgt={}->{} vbat={} soc={} ith={} -> HighSocGentleRamp",
+                        from_tgt, eff_tgt, vbat, self.batt.ui_soc, self.session.thermal.ith_cur
+                    ),
+                );
+            } else if let Some(a) = self.active_mut() {
+                a.pending_thermal_recover = Some((from_tgt, expires_ms));
+            }
+        }
+    }
+
     fn run_thermal(&mut self, now_ms: u64) -> BusMa {
         let v_high = self.v_high_ok();
         let ibus = self.ibat_ibus();
@@ -1106,7 +1246,7 @@ impl ControlEngine {
             temp: Temp01C(self.batt.batt_temp),
             cap: BusMa(self.effective_cap_ma()),
             floor: BusMa(self.cfg.derate_floor_ma),
-            target: Temp01C(self.cfg.thermal_target),
+            target: Temp01C(self.cfg.effective_thermal_target(self.session.night_active)),
             now_ms,
             cv_only,
             discharging: self.batt.discharging,
@@ -1410,10 +1550,12 @@ impl ControlEngine {
         Self::log(
             &mut ev,
             format!(
-                "cvchg {} (Rust / {} {} soc={} kmi={} profile={}) start DRY_RUN={} thermal_tgt={} floor={} setpoint={} pps_sp={} pps_clamp={} fv={} red={} failsafe={} hold={} max_temp={} resume_temp={} cv_soc={} cv_vbat={} ufcs={} vooc={} pps={} svooc_cv={}(ap={}) bypass_buck={} ladder={}/+{}mv full_hook={} ufcs_cap={} pps_cap={} svooc_cap={} div={}",
+                "cvchg {} (Rust / {} {} soc={} kmi={} profile={}) start DRY_RUN={} thermal_tgt={} night={}/{:04}-{:04}->{} floor={} setpoint={} pps_sp={} pps_clamp={} fv={} red={} failsafe={} hold={} max_temp={} resume_temp={} cv_soc={} cv_vbat={} ufcs={} vooc={} pps={} svooc_cv={}(ap={}) bypass_buck={} ladder={}/+{}mv full_hook={} ufcs_cap={} pps_cap={} svooc_cap={} div={}",
                 MODULE_VERSION, self.policy.model, self.policy.cell_series.as_str(),
                 self.policy.soc_vendor.as_str(), self.policy.kmi_key, self.policy.profile_label,
-                u8::from(obs.dry_run), self.cfg.thermal_target, self.cfg.derate_floor_ma,
+                u8::from(obs.dry_run), self.cfg.thermal_target, self.cfg.night_thermal_enable,
+                self.cfg.night_thermal_start, self.cfg.night_thermal_end,
+                self.cfg.night_thermal_target, self.cfg.derate_floor_ma,
                 self.cfg.setpoint, self.cfg.pps_setpoint, self.policy.pps_no_ladder_clamp.0,
                 self.cfg.fv_target, self.cfg.hard_red, self.cfg.failsafe,
                 self.cfg.failsafe_hold_ticks, tb.engage_max.0, tb.engage_resume.0,
@@ -1656,6 +1798,18 @@ impl ControlEngine {
 
         self.update_cap(ev, obs);
         self.refresh_eff(obs.cvchg_loaded);
+        let eff_night = self.cfg.night_thermal_enable == 1 && obs.night_active;
+        if eff_night != self.session.night_active {
+            self.session.night_active = eff_night;
+            Self::log(
+                ev,
+                format!(
+                    "NIGHT_THERMAL active={} eff_tgt={}",
+                    u8::from(eff_night),
+                    self.cfg.effective_thermal_target(eff_night)
+                ),
+            );
+        }
         if self.write_fail {
             return Some(self.exit_fatal(obs, ev, "WRITE_FAIL"));
         }
@@ -2383,6 +2537,8 @@ impl ControlEngine {
         }
 
         // Thermal ceiling, read-only T_FG soft-derate guard & HARD_RED check
+        let eff_thermal_tgt = self.cfg.effective_thermal_target(self.session.night_active);
+        self.adjust_thermal_for_target_change(eff_thermal_tgt, now, &mut ev);
         let ceiling = self.run_thermal(now);
         let tfg_protect = self.step_tfg_guard(obs, &mut ev, eff_cap, self.cfg.derate_floor_ma);
         let eff_thermal_ceil = match tfg_protect {
@@ -2459,7 +2615,8 @@ impl ControlEngine {
                     &mut ev,
                     format!(
                         "THERMAL t={} pred={} tgt={} ith={} ceiling={} target={}",
-                        self.batt.batt_temp, self.session.thermal.pred, self.cfg.thermal_target,
+                        self.batt.batt_temp, self.session.thermal.pred,
+                        self.cfg.effective_thermal_target(self.session.night_active),
                         self.session.thermal.ith_cur, ceiling.0, bound.0
                     ),
                 );
@@ -3075,10 +3232,11 @@ impl ControlEngine {
         let cap = self.effective_cap_ma();
         let ibat_ibus = self.ibat_ibus();
         let floor = self.cfg.derate_floor_ma.clamp(500, cap);
+        let eff_tgt = self.cfg.effective_thermal_target(self.session.night_active);
         if !self.batt.discharging {
             self.session.thermal.anchor_headroom(
                 Temp01C(temp),
-                Temp01C(self.cfg.thermal_target),
+                Temp01C(eff_tgt),
                 ibat_ibus,
                 BusMa(floor),
                 BusMa(cap),
@@ -3090,7 +3248,7 @@ impl ControlEngine {
             temp: Temp01C(temp),
             cap: BusMa(cap),
             floor: BusMa(floor),
-            target: Temp01C(self.cfg.thermal_target),
+            target: Temp01C(eff_tgt),
             now_ms: now,
             cv_only: self.batt.ui_soc >= ADSP_VOOC_RATCHET_SOC,
             discharging: self.batt.discharging,
@@ -3120,7 +3278,7 @@ impl ControlEngine {
                 &mut ev,
                 format!(
                     "ADSP_VOOC_ASSIST on temp={} tgt={} soc={} cap={} vooc_curr={}mA",
-                    temp, self.cfg.thermal_target, self.batt.ui_soc, cap, vooc_ma
+                    temp, eff_tgt, self.batt.ui_soc, cap, vooc_ma
                 ),
             );
         }

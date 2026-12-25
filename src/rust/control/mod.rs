@@ -862,6 +862,8 @@ pub(crate) struct Controller {
     pub(crate) temp_disabled_nodes: Vec<&'static str>,
     last_thermal_line: String,
     last_state_line: String,
+    adv_tracker: crate::adv_info::AdvCaptureTracker,
+    adv_worker: crate::adv_info::AdvAsyncWorker,
     cleanup_done: bool,
 }
 
@@ -877,6 +879,10 @@ impl Controller {
         for line in init_logs {
             log_line(&line);
         }
+        let initial_plug_ktime_s = std::env::var("CVCHG_PLUG_KTIME_S")
+            .ok()
+            .and_then(|s| s.trim().parse::<f64>().ok())
+            .filter(|v| v.is_finite() && *v >= 0.0);
         Self {
             env,
             engine,
@@ -887,6 +893,10 @@ impl Controller {
             temp_disabled_nodes: Vec::new(),
             last_thermal_line: String::new(),
             last_state_line: String::new(),
+            adv_tracker: crate::adv_info::AdvCaptureTracker::with_initial_plug_ktime(
+                initial_plug_ktime_s,
+            ),
+            adv_worker: crate::adv_info::AdvAsyncWorker::default(),
             cleanup_done: false,
         }
     }
@@ -1041,6 +1051,12 @@ impl Controller {
             svooc_init_cap_ma: read_num_val(&self.env.cvchg_param_dir.join("svooc_init_cap_ma")),
             shell_inject_on: self.rec.shell_inject.is_active(),
         });
+        let night_active = self.engine.cfg.night_thermal_enable == 1
+            && crate::config::is_night_window(
+                crate::sys::local_hhmm_if_locked(),
+                self.engine.cfg.night_thermal_start,
+                self.engine.cfg.night_thermal_end,
+            );
         TickObs {
             now_ms: now,
             usb_online,
@@ -1058,6 +1074,7 @@ impl Controller {
             ht_hold_exists: ht_hold_exists(&self.env),
             kernel_safety: votes.kernel_safety,
             health,
+            night_active,
         }
     }
 
@@ -1175,14 +1192,22 @@ impl Controller {
             .map(|a| a.proto)
             .or_else(|| ActiveProto::from_chgtype(self.engine.batt.charge_type))
             .unwrap_or(ActiveProto::Ufcs);
-        match tr_proto.timer_reset_strategy() {
+        let pre_tr_ktime_s = crate::sys::uptime_secs();
+        let did_renego = match tr_proto.timer_reset_strategy() {
             TrStrategy::MmiPulse => self.run_ufcs_mmi_timer_reset_io(tr_proto, reason),
             TrStrategy::VoocDisableCycle => self.run_svooc_disable_timer_reset_io(tr_proto, reason),
-            TrStrategy::None => {}
+            TrStrategy::None => false,
+        };
+        if did_renego {
+            self.adv_tracker.schedule_renegotiation(
+                now_ms(),
+                pre_tr_ktime_s,
+                self.engine.batt.charge_type,
+            );
         }
     }
 
-    fn run_ufcs_mmi_timer_reset_io(&mut self, tr_proto: ActiveProto, reason: &str) {
+    fn run_ufcs_mmi_timer_reset_io(&mut self, tr_proto: ActiveProto, reason: &str) -> bool {
         self.log_timer_reset_start(reason);
 
         if let CurrentActuator::Votable(node) = tr_proto.current_actuator() {
@@ -1210,7 +1235,7 @@ impl Controller {
             let _ = mmi_restore(&self.env);
             self.restore_temp_proto_disable();
             self.engine.session.thermal.reset_window(self.engine.batt.batt_temp, t);
-            return;
+            return false;
         }
 
         let pulse_ms = self.engine.cfg.timer_reset_pulse_ms.clamp(1000, 5000) as u64;
@@ -1221,7 +1246,7 @@ impl Controller {
             log_line("TIMER_RESET write1 retry failed -> write_fail");
             self.restore_temp_proto_disable();
             self.engine.mark_write_fail();
-            return;
+            return false;
         }
 
         let (mut poll, mut renego_ok, mut latest_batt) = (0u32, self.env.dry_run, None);
@@ -1259,6 +1284,7 @@ impl Controller {
             latest_batt, now_ms(), renego_ok, pulse_ms, poll, cvchg_loaded(&self.env),
         );
         self.handle_events(done_ev);
+        true
     }
 
     /// Stage 2 helper: poll until AP-VOOCPHY exits and 3.0s `check_charger_out_work` completes.
@@ -1360,13 +1386,13 @@ impl Controller {
     /// Stage 2: force `VOOC_DISABLE=1` and wait for soft exit (`vbus < 6000` with `ct != 14`, or `ct == 14` with `vooc_started=0`, `vooc_charging=0`, `vooc_online_keep: 1->0` / 3.5s fallback) + 500ms settle (8000ms cap).
     /// Stage 3: sample `pre_ap_seen` AFTER exit settles, release only `VOOC_DISABLE`, and poll up to 12s for `ct == 14 && vbus > 7000 && ap_seen > pre_ap_seen`.
     /// Stage 4: restore competing disables and commit outcome (`renego=0` exits to `Idle` if dropped, or keeps `Active` if still HV `ct==14`, and latches session).
-    pub(crate) fn run_svooc_disable_timer_reset_io(&mut self, tr_proto: ActiveProto, reason: &str) {
+    pub(crate) fn run_svooc_disable_timer_reset_io(&mut self, tr_proto: ActiveProto, reason: &str) -> bool {
         if PlatformCaps::probe_votables(&self.env).disable_mode_for(tr_proto.disable_node())
             == ProtoDisableMode::StockOnlySkip
         {
             log_line("TIMER_RESET SKIP VOOC_DISABLE missing (StockOnlySkip)");
             self.engine.latch_tr_unavailable(tr_proto);
-            return;
+            return false;
         }
 
         self.log_timer_reset_start(reason);
@@ -1395,7 +1421,7 @@ impl Controller {
             }
             self.restore_temp_proto_disable();
             self.engine.session.thermal.reset_window(self.engine.batt.batt_temp, t);
-            return;
+            return false;
         }
 
         let (exit_ok, exit_batt) = self.wait_svooc_soft_exit(8000, 250, 500);
@@ -1427,7 +1453,7 @@ impl Controller {
                 cvchg_loaded(&self.env),
             );
             self.handle_events(done_ev);
-            return;
+            return false;
         }
 
         // Sample `pre_ap_seen` only after old session exit + settle so tail frames cannot forge re-handshake.
@@ -1440,7 +1466,7 @@ impl Controller {
             log_line("TIMER_RESET SVOOC VOOC_DISABLE=0 retry failed -> write_fail");
             self.restore_temp_proto_disable();
             self.engine.mark_write_fail();
-            return;
+            return false;
         }
 
         let (renego_ok, poll_ms, poll_batt) =
@@ -1459,6 +1485,7 @@ impl Controller {
             cvchg_loaded(&self.env),
         );
         self.handle_events(done_ev);
+        true
     }
 
     fn handle_events(&mut self, events: Vec<TickEvent>) {
@@ -1508,6 +1535,9 @@ impl Controller {
         }
         let _ = fs::remove_file(self.env.thermal_file());
         let _ = fs::remove_file(self.env.state_file());
+        if self.engine.clean_unplug_exit {
+            self.adv_worker.cancel_and_clear(&self.env);
+        }
         self.last_thermal_line.clear();
         self.last_state_line.clear();
     }
@@ -1518,6 +1548,58 @@ impl Controller {
         self.reload_conf_if_changed();
         if !self.temp_disabled_nodes.is_empty() {
             let _ = self.restore_temp_proto_disable();
+        }
+    }
+
+    fn observe_adv_capture(&mut self, obs: &TickObs) {
+        if let Some(done) = self.adv_worker.poll_outcome() {
+            log_line(&format!(
+                "ADV_CAPTURE retry={} captured={} sid={} adp={} id={} emark={} pdo={} r_mos={} ktime={}",
+                u8::from(done.is_retry),
+                u8::from(done.info.captured),
+                if done.info.session_id.is_empty() { "-" } else { &done.info.session_id },
+                if done.info.adapter_t.is_empty() { "-" } else { &done.info.adapter_t },
+                if done.info.adapter_id.is_empty() { "-" } else { &done.info.adapter_id },
+                if done.info.emark_cable_type.is_empty() { "-" } else { &done.info.emark_cable_type },
+                u8::from(done.info.has_any_pdo()),
+                done.info
+                    .mos_r_mohm
+                    .map_or_else(|| "-".to_string(), |v| v.to_string()),
+                done.plug_ktime_s
+                    .map_or_else(|| "none".to_string(), |v| format!("{:.1}", v)),
+            ));
+            self.adv_tracker
+                .note_capture_result(done.charge_type, obs.now_ms, &done.info);
+        }
+
+        let ct = obs.batt.as_ref().map_or(0, |b| b.charge_type);
+        match self.adv_tracker.observe(
+            obs.usb_online,
+            ct,
+            obs.now_ms,
+            crate::sys::uptime_secs(),
+        ) {
+            crate::adv_info::AdvCaptureAction::None => {}
+            crate::adv_info::AdvCaptureAction::Clear => {
+                self.adv_worker.cancel_and_clear(&self.env);
+            }
+            crate::adv_info::AdvCaptureAction::Capture {
+                plug_ktime_s,
+                is_retry,
+            } => {
+                if self.env.dry_run {
+                    return;
+                }
+                if !self
+                    .adv_worker
+                    .spawn_capture(self.env.clone(), ct, plug_ktime_s, is_retry)
+                    && self.adv_worker.is_in_flight()
+                {
+                    // Avoid silently dropping a due capture while a previous worker is still busy.
+                    self.adv_tracker
+                        .schedule_renegotiation(obs.now_ms, plug_ktime_s, ct);
+                }
+            }
         }
     }
 
@@ -1560,6 +1642,8 @@ impl Controller {
             if let Some(code) = exit_code {
                 return code;
             }
+            // Run optional handshake dmesg capture after PID actuation so it never stalls control ticks.
+            self.observe_adv_capture(&obs);
             if sleep_ms > 0 {
                 sleep_interruptible(sleep_ms);
             }

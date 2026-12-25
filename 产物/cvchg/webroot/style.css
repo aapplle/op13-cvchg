@@ -971,6 +971,12 @@ html.modal-open, body.modal-open { overflow: hidden; }
   opacity: 0.46;
   cursor: not-allowed;
 }
+.field-input .field-time-input {
+  cursor: pointer;
+  caret-color: transparent;
+  -webkit-user-select: none;
+  user-select: none;
+}
 .field-input em {
   font-style: normal;
   font-size: 12px;
@@ -1660,6 +1666,134 @@ html.modal-open, body.modal-open { overflow: hidden; }
   pointer-events: none;
 }
 .coui-toast[hidden] { display: none; }
+
+.adv-entry-card { margin-top: 12px; }
+.adv-sec-title {
+  margin: 12px 2px 6px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--coui-text-sec);
+}
+.adv-sec-title:first-child { margin-top: 2px; }
+.adv-list-box {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 10px 12px;
+  border-radius: 14px;
+  background: var(--coui-card-2, rgba(127,127,127,0.08));
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--coui-text);
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+.adv-note {
+  margin-top: 6px;
+  font-size: 11px;
+  color: var(--coui-text-sec);
+  line-height: 1.4;
+}
+
+/* ColorOS 17 / iOS 风格 24 小时制无限循环 3D 滚轮时间选择器 */
+.tp-sheet {
+  padding: 10px 22px calc(22px + var(--bottom-inset));
+}
+.tp-preview-sub {
+  margin: 4px 0 14px;
+  font-size: 12.5px;
+  font-variant-numeric: tabular-nums;
+  color: var(--coui-text-sec);
+}
+.tp-preview-sub.warn {
+  color: var(--coui-warn, #f59e0b);
+  font-weight: 600;
+}
+.tp-drum {
+  position: relative;
+  border-radius: 26px;
+  background: var(--coui-bg);
+  padding: 0 24px;
+  overflow: hidden;
+  border: 1px solid var(--coui-divider);
+}
+.tp-wheel-indicator {
+  position: absolute;
+  left: 16px;
+  right: 16px;
+  top: 84px;
+  height: 42px;
+  border-radius: 13px;
+  background: var(--coui-card);
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.05);
+  pointer-events: none;
+}
+:root[data-theme="dark"] .tp-wheel-indicator {
+  background: var(--coui-card-2);
+  box-shadow: none;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) .tp-wheel-indicator {
+    background: var(--coui-card-2);
+    box-shadow: none;
+  }
+}
+.tp-wheel-wrap {
+  position: relative;
+  z-index: 1;
+  height: 210px;
+  display: grid;
+  grid-template-columns: 76px 76px;
+  justify-content: center;
+  gap: 28px;
+  align-items: center;
+}
+.tp-col {
+  height: 210px;
+  overflow-y: auto;
+  overflow-x: hidden;
+  overscroll-behavior: contain;
+  scroll-snap-type: y mandatory;
+  -webkit-overflow-scrolling: touch;
+  scrollbar-width: none;
+  padding: 84px 0;
+  box-sizing: border-box;
+  -webkit-mask-image: linear-gradient(to bottom, transparent 0%, #000 22%, #000 78%, transparent 100%);
+  mask-image: linear-gradient(to bottom, transparent 0%, #000 22%, #000 78%, transparent 100%);
+}
+.tp-col::-webkit-scrollbar {
+  display: none;
+}
+.tp-item {
+  height: 42px;
+  line-height: 42px;
+  text-align: center;
+  scroll-snap-align: center;
+  font-size: 24px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  color: var(--coui-text-sec);
+  cursor: pointer;
+  -webkit-user-select: none;
+  user-select: none;
+  transform-origin: center center;
+}
+.tp-item.active {
+  color: var(--coui-text);
+  font-weight: 650;
+}
+.tp-presets {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 7px;
+  margin-top: 14px;
+}
+.tp-presets .chip-btn {
+  padding: 5px 11px;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
 
 @media (max-width: 380px) {
   .hero-num { font-size: 34px; }

@@ -63,6 +63,18 @@ pub const fn thermal_anti_windup_margin(cap: BusMa) -> i64 {
     }
 }
 
+/// Strongly typed request for `ThermalState::anchor_for_drop`.
+#[derive(Clone, Copy, Debug)]
+pub struct ThermalAnchorReq {
+    pub temp: Temp01C,
+    pub target: Temp01C,
+    pub live_ma: BusMa,
+    pub floor: BusMa,
+    pub cap: BusMa,
+    pub min_temp_margin: i64,
+    pub min_drop_ma: i64,
+}
+
 /// Strongly typed single-tick input to `ThermalState::step`.
 #[derive(Clone, Copy, Debug)]
 pub struct ThermalInput {
@@ -89,6 +101,7 @@ pub struct ThermalState {
     pub hist_last_ms: u64,
     pub last_ms: u64,
     pub drop_ms: u64,
+    pub last_target: Option<i64>,
 }
 
 impl ThermalState {
@@ -176,10 +189,11 @@ impl ThermalState {
                 let scale10 = (self.ith_cur * 10 / 5000).clamp(5, 18);
                 let mut raw_rate = -(slope_term + 2 * eff_err) * scale10 / 10;
 
+                let allow_slope_up = err <= -20 && self.pred <= target - 10;
                 if raw_rate > 0
                     && (err > -3
                         || span_ms < 15_000
-                        || slope60 > 0
+                        || (slope60 > 0 && !allow_slope_up)
                         || inp.cv_only
                         || inp.discharging
                         || !inp.v_high_ok
@@ -205,7 +219,26 @@ impl ThermalState {
 
         self.ith_cur = self.ith_cur.clamp(floor, cap);
         self.ceil = self.ith_cur;
+        self.last_target = Some(target);
         BusMa(self.ceil)
+    }
+
+    /// Immediately drop unused thermal headroom down to `live_ma` when `temp >= target + min_temp_margin`
+    /// and current headroom exceeds `anchor` by at least `min_drop_ma`.
+    pub fn anchor_for_drop(&mut self, req: ThermalAnchorReq) -> Option<i64> {
+        if !self.init
+            || req.live_ma.0 <= 0
+            || req.temp.0 < req.target.0.saturating_add(req.min_temp_margin)
+        {
+            return None;
+        }
+        let anchor = req.live_ma.0.clamp(req.floor.0, req.cap.0);
+        if self.ith_cur >= anchor.saturating_add(req.min_drop_ma.max(1)) {
+            let prev = self.ith_cur;
+            self.ith_cur = anchor;
+            return Some(prev);
+        }
+        None
     }
 
     /// Pull down stale high headroom near live `ibat_ibus` when approaching `target` temp

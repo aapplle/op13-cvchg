@@ -2113,6 +2113,10 @@ fn test_op13_pjz110_snapshot_zero_regression() {
         concat!(
             "CFG_THERMAL_TARGET=450\n",
             "CFG_DERATE_FLOOR_MA=910\n",
+            "CFG_NIGHT_THERMAL_ENABLE=0\n",
+            "CFG_NIGHT_THERMAL_START=2300\n",
+            "CFG_NIGHT_THERMAL_END=700\n",
+            "CFG_NIGHT_THERMAL_TARGET=380\n",
             "CFG_SHELL_TEMP_INJECT=1\n",
             "CFG_SHELL_TEMP_INJECT_VAL=360\n",
             "CFG_BYPASS_FORCE_BUCK=0\n",
@@ -2187,6 +2191,8 @@ fn test_op13_pjz110_snapshot_zero_regression() {
         "ZW_PID=0\n",
         "CW_PID=0\n",
         "CTL_PHASE=stopped\n",
+        "ACTIVE_CSV=\n",
+        "ADV_SIG=\n",
         "HT_HOLD=0\n",
         "PLC_BYPASS=0\n",
         "PLC_STATUS=2\n",
@@ -2226,6 +2232,8 @@ fn test_op13_pjz110_snapshot_zero_regression() {
         "DYN_CAP=9100\n",
         "DYN_CEILING=\n",
         "THERMAL_PRED=\n",
+        "NIGHT_ACTIVE=0\n",
+        "EFF_THERMAL_TARGET=450\n",
         "UFCS_DIS_ACTIVE=0\n",
         "UFCS_DIS_VAL=0\n",
         "VOOC_DIS_ACTIVE=0\n",
@@ -9256,5 +9264,909 @@ fn test_audit_fixes_stale_ko_ladder_fallback_dt_neg_cache_svooc_canary_and_fs_pi
     );
 
     let _ = fs::remove_dir_all(base);
+}
+
+#[test]
+fn test_active_csv_exported_in_live_status() {
+    let (base, env) = make_temp_env("active_csv_status");
+    // No running controller -> ACTIVE_CSV must be empty
+    let (rc0, st0) = dispatch_webui(&env, &["status".into()]);
+    assert_eq!(rc0, 0);
+    assert!(st0.contains("ACTIVE_CSV=\n"), "{}", st0);
+
+    // Invalid filename in state.txt must be ignored (path traversal guard)
+    fs::write(
+        env.state_file(),
+        "PHASE=engaged\nCSV_FILE=../evil.csv\n",
+    )
+    .unwrap();
+    let (rc1, st1) = dispatch_webui(&env, &["status".into()]);
+    assert_eq!(rc1, 0);
+    assert!(st1.contains("ACTIVE_CSV=\n"), "{}", st1);
+
+    let _ = fs::remove_dir_all(base);
+}
+
+#[test]
+fn test_night_thermal_window_config_and_engine_smooth_switch() {
+    use crate::config::{is_night_window, is_valid_hhmm};
+    use crate::control::{ControlEngine, StartupObs, TickObs};
+
+    // 1. Pure HHMM validation and cross-midnight / daytime window semantics
+    assert!(is_valid_hhmm(0));
+    assert!(is_valid_hhmm(700));
+    assert!(is_valid_hhmm(2359));
+    assert!(!is_valid_hhmm(-1));
+    assert!(!is_valid_hhmm(2360));
+    assert!(!is_valid_hhmm(2400));
+
+    // Cross-midnight: 23:00 -> 07:00
+    assert!(is_night_window(Some(2300), 2300, 700));
+    assert!(is_night_window(Some(2359), 2300, 700));
+    assert!(is_night_window(Some(0), 2300, 700));
+    assert!(is_night_window(Some(659), 2300, 700));
+    assert!(!is_night_window(Some(700), 2300, 700));
+    assert!(!is_night_window(Some(2259), 2300, 700));
+    assert!(!is_night_window(Some(1200), 2300, 700));
+    // Same-day: 01:00 -> 05:30
+    assert!(is_night_window(Some(100), 100, 530));
+    assert!(is_night_window(Some(529), 100, 530));
+    assert!(!is_night_window(Some(530), 100, 530));
+    assert!(!is_night_window(Some(59), 100, 530));
+    // Fail-safe on unlocked timezone or equal/invalid bounds
+    assert!(!is_night_window(None, 2300, 700));
+    assert!(!is_night_window(Some(2330), 2300, 2300));
+    assert!(!is_night_window(Some(2330), 2500, 700));
+
+    // 2. Config round-trip, validation & sanitize
+    let pol = DevicePolicy::op13_baseline();
+    let mut cfg = Config::default_for(&pol);
+    assert_eq!(cfg.night_thermal_enable, 0);
+    assert_eq!(cfg.effective_thermal_target(true), 450);
+    cfg.set_var("NIGHT_THERMAL_ENABLE", "1").unwrap();
+    cfg.set_var("NIGHT_THERMAL_START", "2230").unwrap();
+    cfg.set_var("NIGHT_THERMAL_END", "630").unwrap();
+    cfg.set_var("NIGHT_THERMAL_TARGET", "380").unwrap();
+    assert!(cfg.validate_for(&pol).is_ok());
+    assert_eq!(cfg.effective_thermal_target(false), 450);
+    assert_eq!(cfg.effective_thermal_target(true), 380);
+
+    let mut bad_win = cfg.clone();
+    bad_win.night_thermal_end = 2230;
+    assert_eq!(
+        bad_win.validate_for(&pol).unwrap_err().detail,
+        "NIGHT_THERMAL_WINDOW"
+    );
+    // Equal start/end window is rejected when enabled or when explicitly updated via cmd_set_conf,
+    // while sanitize_for resets both window bounds to 2300/700 to avoid self-deadlock when disabled.
+    let mut bad_win_off = bad_win.clone();
+    bad_win_off.night_thermal_enable = 0;
+    assert!(bad_win_off.validate_for(&pol).is_ok());
+    bad_win.sanitize_for(&pol);
+    assert_eq!(bad_win.night_thermal_enable, 0);
+    assert_eq!(bad_win.night_thermal_start, 2300);
+    assert_eq!(bad_win.night_thermal_end, 700);
+
+    let (wbase, wenv) = make_temp_env("night_win_deadlock");
+    fs::write(
+        &wenv.conf_path,
+        "THERMAL_TARGET=450\nNIGHT_THERMAL_ENABLE=0\nNIGHT_THERMAL_START=2200\nNIGHT_THERMAL_END=2200\n",
+    )
+    .unwrap();
+    // Unrelated edits must NOT be deadlocked by pre-existing equal disabled window.
+    let (rc_ok, out_ok) = dispatch_webui(&wenv, &["set_conf".into(), "THERMAL_TARGET=440".into()]);
+    assert_eq!(rc_ok, 0, "{}", out_ok);
+    // Explicitly submitting equal start/end must still be rejected even when switch is off.
+    let (rc_bad, out_bad) = dispatch_webui(
+        &wenv,
+        &[
+            "set_conf".into(),
+            "NIGHT_THERMAL_START=2100".into(),
+            "NIGHT_THERMAL_END=2100".into(),
+        ],
+    );
+    assert_ne!(rc_bad, 0);
+    assert!(out_bad.contains("NIGHT_THERMAL_WINDOW"), "{}", out_bad);
+    let _ = fs::remove_dir_all(wbase);
+
+    let mut bad_min = cfg.clone();
+    bad_min.night_thermal_start = 1299;
+    assert_eq!(
+        bad_min.validate_for(&pol).unwrap_err().detail,
+        "NIGHT_THERMAL_START"
+    );
+
+    let mut bad_tgt = cfg.clone();
+    bad_tgt.night_thermal_target = 510;
+    assert_eq!(
+        bad_tgt.validate_for(&pol).unwrap_err().detail,
+        "NIGHT_THERMAL_TARGET"
+    );
+
+    // 3. ControlEngine switches thermal target smoothly day -> night -> day without dropping ActiveSession
+    let (tbase, tenv) = make_temp_env("night_thermal_eng");
+    let caps = PlatformCaps::probe(&tenv);
+    let (mut eng, _) = ControlEngine::new(cfg, pol, caps, true);
+    let _ = eng.init_session(&StartupObs {
+        now_ms: 1000,
+        dry_run: false,
+        cvchg_loaded: true,
+        init_temp: Some(360),
+        ht_hold_exists: false,
+        plc_on: false,
+        plc_status: "0".to_string(),
+        warm_stat: None,
+        svooc_stat: None,
+    });
+    let mk_batt = |temp: i64| BatteryLog {
+        charge_type: 15,
+        wired_online: 1,
+        wired_vbus_mv: 9200,
+        ui_soc: 45,
+        vbat_mv: 4200,
+        ibat_ma: 8000,
+        batt_temp: temp,
+        ..Default::default()
+    };
+    let o_day = eng.step_tick(&TickObs {
+        now_ms: 2000,
+        usb_online: Some(true),
+        adapter_power: 100_000,
+        cpa_power: 100_000,
+        cvchg_loaded: true,
+        batt: Some(mk_batt(390)),
+        night_active: false,
+        ..TickObs::default()
+    });
+    assert!(eng.active().is_some());
+    assert!(!eng.session.night_active);
+    let _ = o_day;
+
+    let o_night = eng.step_tick(&TickObs {
+        now_ms: 3000,
+        usb_online: Some(true),
+        adapter_power: 100_000,
+        cpa_power: 100_000,
+        cvchg_loaded: true,
+        batt: Some(mk_batt(405)),
+        night_active: true,
+        ..TickObs::default()
+    });
+    assert!(eng.active().is_some(), "night switch must keep ActiveSession alive");
+    assert!(eng.session.night_active);
+    assert!(
+        o_night
+            .events
+            .iter()
+            .any(|e| matches!(e, crate::control::TickEvent::Log(s) if s.contains("NIGHT_THERMAL active=1 eff_tgt=380"))),
+        "{:?}",
+        o_night.events
+    );
+    assert!(eng.active().unwrap().target.0 < 9100 || eng.session.thermal.ceil < 9100);
+
+    let o_day2 = eng.step_tick(&TickObs {
+        now_ms: 4000,
+        usb_online: Some(true),
+        adapter_power: 100_000,
+        cpa_power: 100_000,
+        cvchg_loaded: true,
+        batt: Some(mk_batt(405)),
+        night_active: false,
+        ..TickObs::default()
+    });
+    assert!(eng.active().is_some());
+    assert!(!eng.session.night_active);
+    assert!(
+        o_day2
+            .events
+            .iter()
+            .any(|e| matches!(e, crate::control::TickEvent::Log(s) if s.contains("NIGHT_THERMAL active=0 eff_tgt=450"))),
+        "{:?}",
+        o_day2.events
+    );
+    let _ = fs::remove_dir_all(tbase);
+}
+
+#[test]
+fn test_thermal_drop_anchors_live_current_and_night_to_day_recovers_cv() {
+    use crate::control::{ControlEngine, StartupObs, TickEvent, TickObs, VoteSource};
+    use crate::units::BusMa;
+
+    let (tbase, tenv) = make_temp_env("thermal_anchor_recover");
+    let caps = PlatformCaps::probe(&tenv);
+    let pol = DevicePolicy::op13_baseline();
+    let mut cfg = Config::default_for(&pol);
+    cfg.thermal_target = 495;
+    cfg.engage_max_temp = 495;
+    cfg.engage_resume_temp = 475;
+    cfg.night_thermal_enable = 1;
+    cfg.night_thermal_target = 350;
+    cfg.soc_cv_only = 85;
+    cfg.vbat_cv_only = 4560;
+
+    let (mut eng, _) = ControlEngine::new(cfg, pol, caps, true);
+    let _ = eng.init_session(&StartupObs {
+        now_ms: 1000,
+        dry_run: false,
+        cvchg_loaded: true,
+        init_temp: Some(365),
+        ht_hold_exists: false,
+        plc_on: false,
+        plc_status: "0".to_string(),
+        warm_stat: None,
+        svooc_stat: None,
+    });
+
+    let mk_batt = |soc: i64, vbat: i64, ibat_ma: i64, temp: i64| BatteryLog {
+        charge_type: 15,
+        ui_soc: soc,
+        batt_soc: soc,
+        vbat_mv: vbat,
+        ibat_ma,
+        ibat_raw: -ibat_ma,
+        batt_temp: temp,
+        shell_temp: temp,
+        wired_online: 1,
+        wired_vbus_mv: 9000,
+        discharging: false,
+        led_on: false,
+        ..Default::default()
+    };
+
+    // 1. Engage in daytime (`49.5°C`), then hit CV_ONLY at `vbat=4560` with `ibat≈2800mA`
+    let _ = eng.step_tick(&TickObs {
+        now_ms: 2000,
+        usb_online: Some(true),
+        adapter_power: 100_000,
+        cpa_power: 100_000,
+        cvchg_loaded: true,
+        batt: Some(mk_batt(84, 4560, 2800, 373)),
+        night_active: false,
+        ..TickObs::default()
+    });
+    assert!(eng.active().unwrap().cv_stage.is_cv_only());
+    assert_eq!(eng.session.thermal.ith_cur, 9100);
+
+    // 2. Enter night thermal (`35.0°C`) while `temp=37.3°C >= 35.0°C` -> must anchor immediately
+    //    to live charging current (`<= 2800mA`), NOT slew down from `9100mA`!
+    let o_drop = eng.step_tick(&TickObs {
+        now_ms: 3000,
+        usb_online: Some(true),
+        adapter_power: 100_000,
+        cpa_power: 100_000,
+        cvchg_loaded: true,
+        batt: Some(mk_batt(86, 4555, 2700, 373)),
+        night_active: true,
+        ..TickObs::default()
+    });
+    assert!(
+        o_drop
+            .events
+            .iter()
+            .any(|e| matches!(e, TickEvent::Log(s) if s.contains("THERMAL_ANCHOR 9100->"))),
+        "{:?}",
+        o_drop.events
+    );
+    assert!(
+        eng.session.thermal.ith_cur <= 2700,
+        "ith_cur={} should anchor immediately to <=2700mA",
+        eng.session.thermal.ith_cur
+    );
+
+    // 3. Simulate thermal smoothly pulling charging down to floor (`910mA`) and vbat settling to 4380mV
+    let mut now = 4000u64;
+    for i in 0..20i64 {
+        let v = (4555 - i * 9).max(4380);
+        let ib = (2700 - i * 95).max(910);
+        let _ = eng.step_tick(&TickObs {
+            now_ms: now,
+            usb_online: Some(true),
+            adapter_power: 100_000,
+            cpa_power: 100_000,
+            cvchg_loaded: true,
+            batt: Some(mk_batt(87, v, ib, 372)),
+            night_active: true,
+            ..TickObs::default()
+        });
+        now += 1000;
+    }
+    eng.session.thermal.ith_cur = 910;
+    eng.active_mut().unwrap().target = BusMa(910);
+    eng.active_mut().unwrap().last_win_voter = Some(VoteSource::Thermal);
+
+    // 4. Negative safety check: if overvolt ratchet is locked, night->day MUST NOT unlock CvOnly
+    eng.active_mut().unwrap().pid.ratchet.locked = true;
+    let o_locked = eng.step_tick(&TickObs {
+        now_ms: now,
+        usb_online: Some(true),
+        adapter_power: 100_000,
+        cpa_power: 100_000,
+        cvchg_loaded: true,
+        batt: Some(mk_batt(87, 4380, 910, 372)),
+        night_active: false,
+        ..TickObs::default()
+    });
+    assert!(
+        eng.active().unwrap().cv_stage.is_cv_only(),
+        "ratchet.locked must block THERMAL_RECOVER"
+    );
+    assert!(
+        !o_locked
+            .events
+            .iter()
+            .any(|e| matches!(e, TickEvent::Log(s) if s.contains("THERMAL_RECOVER")))
+    );
+
+    // 5. Unlocked night -> day transition (`35.0°C -> 49.5°C`) recovers gently above 910mA!
+    eng.active_mut().unwrap().pid.ratchet.locked = false;
+    eng.session.thermal.last_target = Some(350);
+    now += 1000;
+    let o_rec = eng.step_tick(&TickObs {
+        now_ms: now,
+        usb_online: Some(true),
+        adapter_power: 100_000,
+        cpa_power: 100_000,
+        cvchg_loaded: true,
+        batt: Some(mk_batt(87, 4380, 910, 372)),
+        night_active: false,
+        ..TickObs::default()
+    });
+    assert!(
+        o_rec
+            .events
+            .iter()
+            .any(|e| matches!(e, TickEvent::Log(s) if s.contains("THERMAL_RECOVER tgt=350->495"))),
+        "{:?}",
+        o_rec.events
+    );
+    assert!(eng.active().unwrap().cv_stage.is_high_soc_ramp());
+    for _ in 0..15 {
+        now += 1000;
+        let _ = eng.step_tick(&TickObs {
+            now_ms: now,
+            usb_online: Some(true),
+            adapter_power: 100_000,
+            cpa_power: 100_000,
+            cvchg_loaded: true,
+            batt: Some(mk_batt(87, 4390, 950, 372)),
+            night_active: false,
+            ..TickObs::default()
+        });
+    }
+    assert!(
+        eng.session.thermal.ith_cur > 910 && eng.active().unwrap().target.0 > 910,
+        "expected recovery >910mA, got ith={} target={}",
+        eng.session.thermal.ith_cur,
+        eng.active().unwrap().target.0
+    );
+
+    // 6. P0-1 regression: steady CV at temp == eff_tgt with screen-off background load dip must NOT
+    //    ratchet ith_cur down or emit THERMAL_ANCHOR.
+    let (tbase2, tenv2) = make_temp_env("cv_steady_no_ratchet");
+    let caps2 = PlatformCaps::probe(&tenv2);
+    let pol2 = DevicePolicy::op13_baseline();
+    let mut cfg2 = Config::default_for(&pol2);
+    cfg2.thermal_target = 400;
+    cfg2.night_thermal_enable = 0;
+    cfg2.soc_cv_only = 85;
+    cfg2.vbat_cv_only = 4560;
+    let (mut eng2, _) = ControlEngine::new(cfg2, pol2, caps2, true);
+    let _ = eng2.init_session(&StartupObs {
+        now_ms: 1000,
+        dry_run: false,
+        cvchg_loaded: true,
+        init_temp: Some(400),
+        ht_hold_exists: false,
+        plc_on: false,
+        plc_status: "0".to_string(),
+        warm_stat: None,
+        svooc_stat: None,
+    });
+    let _ = eng2.step_tick(&TickObs {
+        now_ms: 2000,
+        usb_online: Some(true),
+        adapter_power: 100_000,
+        cpa_power: 100_000,
+        cvchg_loaded: true,
+        batt: Some(mk_batt(88, 4560, 2600, 400)),
+        night_active: false,
+        ..TickObs::default()
+    });
+    eng2.session.thermal.ith_cur = 2600;
+    eng2.active_mut().unwrap().target = BusMa(2600);
+    let o_dip = eng2.step_tick(&TickObs {
+        now_ms: 3000,
+        usb_online: Some(true),
+        adapter_power: 100_000,
+        cpa_power: 100_000,
+        cvchg_loaded: true,
+        // Screen-off background load pulls net ibat down to 1300mA while temp == target (40.0°C)
+        batt: Some(mk_batt(88, 4520, 1300, 400)),
+        night_active: false,
+        ..TickObs::default()
+    });
+    assert_eq!(
+        eng2.session.thermal.ith_cur, 2600,
+        "steady CV screen-off dip must not ratchet ith_cur down"
+    );
+    assert!(
+        !o_dip
+            .events
+            .iter()
+            .any(|e| matches!(e, TickEvent::Log(s) if s.contains("THERMAL_ANCHOR"))),
+        "{:?}",
+        o_dip.events
+    );
+
+    // 7. P1-4 regression: multi-tick recovery survives transient vbat >= stop on transition tick,
+    //    and rising slope60 > 0 far below target (`err <= -20 && pred <= target - 10`) still climbs.
+    let (tbase3, tenv3) = make_temp_env("thermal_multitick_recover");
+    let caps3 = PlatformCaps::probe(&tenv3);
+    let pol3 = DevicePolicy::op13_baseline();
+    let mut cfg3 = Config::default_for(&pol3);
+    cfg3.thermal_target = 450;
+    cfg3.night_thermal_enable = 1;
+    cfg3.night_thermal_target = 350;
+    let (mut eng3, _) = ControlEngine::new(cfg3, pol3, caps3, true);
+    let _ = eng3.init_session(&StartupObs {
+        now_ms: 1000,
+        dry_run: false,
+        cvchg_loaded: true,
+        init_temp: Some(360),
+        ht_hold_exists: false,
+        plc_on: false,
+        plc_status: "0".to_string(),
+        warm_stat: None,
+        svooc_stat: None,
+    });
+    let _ = eng3.step_tick(&TickObs {
+        now_ms: 2000,
+        usb_online: Some(true),
+        adapter_power: 100_000,
+        cpa_power: 100_000,
+        cvchg_loaded: true,
+        batt: Some(mk_batt(88, 4560, 910, 360)),
+        night_active: true,
+        ..TickObs::default()
+    });
+    eng3.session.thermal.ith_cur = 910;
+    eng3.active_mut().unwrap().target = BusMa(910);
+    eng3.active_mut().unwrap().last_win_voter = Some(VoteSource::Thermal);
+    // Transition tick has vbat == stop (4530mV): arms pending_thermal_recover, stays CvOnly.
+    let _ = eng3.step_tick(&TickObs {
+        now_ms: 3000,
+        usb_online: Some(true),
+        adapter_power: 100_000,
+        cpa_power: 100_000,
+        cvchg_loaded: true,
+        batt: Some(mk_batt(88, 4530, 910, 360)),
+        night_active: false,
+        ..TickObs::default()
+    });
+    assert!(eng3.active().unwrap().cv_stage.is_cv_only());
+    // Next tick vbat settles below stop (4420mV): deferred THERMAL_RECOVER fires cleanly.
+    let o_rec = eng3.step_tick(&TickObs {
+        now_ms: 4000,
+        usb_online: Some(true),
+        adapter_power: 100_000,
+        cpa_power: 100_000,
+        cvchg_loaded: true,
+        batt: Some(mk_batt(88, 4420, 910, 360)),
+        night_active: false,
+        ..TickObs::default()
+    });
+    assert!(eng3.active().unwrap().cv_stage.is_high_soc_ramp());
+    assert!(o_rec
+        .events
+        .iter()
+        .any(|e| matches!(e, TickEvent::Log(s) if s.contains("THERMAL_RECOVER"))));
+    // Feed gently rising temp (36.0 -> 36.4°C over 20s, slope60 > 0) while still >= 8°C below 45.0°C.
+    let ith_before = eng3.session.thermal.ith_cur;
+    for i in 1..=20u64 {
+        let _ = eng3.step_tick(&TickObs {
+            now_ms: 4000 + i * 1000,
+            usb_online: Some(true),
+            adapter_power: 100_000,
+            cpa_power: 100_000,
+            cvchg_loaded: true,
+            batt: Some(mk_batt(88, 4430, 910, 360 + (i / 5) as i64)),
+            night_active: false,
+            ..TickObs::default()
+        });
+    }
+    assert!(
+        eng3.session.thermal.ith_cur > ith_before + 100,
+        "expected recovery even with gentle slope60 > 0 well below target: {} -> {}",
+        ith_before,
+        eng3.session.thermal.ith_cur
+    );
+
+    let _ = fs::remove_dir_all(tbase);
+    let _ = fs::remove_dir_all(tbase2);
+    let _ = fs::remove_dir_all(tbase3);
+}
+
+#[test]
+fn test_adv_info_real_4proto_parse_session_isolation_and_webui() {
+    use crate::adv_info::{
+        parse_dmesg_adv_info, AdvCaptureAction, AdvCaptureTracker, AdvSessionInfo,
+    };
+
+    // Real sanitized 4-protocol capture excerpts (100W UFCS -> 33W UFCS -> 55W PPS -> 100W SVOOC)
+    let log_4proto = concat!(
+        "[   0.0] Kernel command line: androidboot.serialno=SECRET123 OPLUS_CHG=1\n",
+        "[10275.045575] [INFO]: OPLUS_CHG[TRACK]([oplus_chg_track_stats_emit_adapter][5092]): chg_stats_info adapter_stat type:general_record flag:AdapterInfo session:1798200964344 ts:1798200964794 stat[battery_type:silicon_p_770 power_mode:wired adapter_t:dcp last_adapter_t:unknow adapter_id:0x0 power:10000 emark_power:0 match_power:0 dock_type: ufcs_emark:oplus=0,id=0x0,adapter_power=0,emark_power=0 pps_adapter_info:]\n",
+        "[10275.123902] [INFO]: OPLUS_CHG[UFCS]([oplus_ufcs_set_adapter_id][665]): set adapter_id=17986\n",
+        "[10275.336210] [ERROR]: OPLUS_CHG[UFCS]([oplus_chg_ufcs_get_emark_info][1293]): emark_info=0x2aa07d004b0\n",
+        "[10275.336215] [INFO]: OPLUS_CHG[UFCS]([oplus_ufcs_deal_emark_info][2456]): emark: cable_type=oplus, hw_ver=170, curr_max=12000 mA, vol_max=20000mV,\n",
+        "[10275.433895] [INFO]: OPLUS_CHG[UFCS]([oplus_ufcs_switch_get_pdo_and_powerbank_info][2929]): pdo[0]: voltage[3600-5000mV, step:20mV], current[500-6000mA, step:50mA]\n",
+        "[10275.433898] [INFO]: OPLUS_CHG[UFCS]([oplus_ufcs_switch_get_pdo_and_powerbank_info][2929]): pdo[1]: voltage[5000-11000mV, step:20mV], current[500-9100mA, step:50mA]\n",
+        "[10275.434171] [INFO]: OPLUS_CHG[TRACK]([oplus_chg_track_stats_emit_adapter][5092]): chg_stats_info adapter_stat type:general_record flag:AdapterInfo session:1798200964344 ts:1798200965183 stat[battery_type:silicon_p_770 power_mode:wired adapter_t:ufcs_oplus last_adapter_t:unknow adapter_id:0x4642 power:100000 emark_power:132000 match_power:1 dock_type: ufcs_emark:oplus=1,id=0x4642,adapter_power=100000,emark_power=132000 pps_adapter_info:]\n",
+        "[10277.041807] [ERROR]: OPLUS_CHG[UFCS]([oplus_ufcs_get_mos_node_impedance][8591]): r_mohm = 176, vchg = 8530, vbatt = 4155, batt_num = 2, iin = 1250\n",
+        "[10277.630979] [ERROR]: OPLUS_CHG[UFCS]([oplus_ufcs_get_mos_node_impedance][8591]): r_mohm = 25, vchg = 8330, vbatt = 4154, batt_num = 2, iin = 850\n",
+        "[10278.730311] [ERROR]: OPLUS_CHG[UFCS]([oplus_ufcs_get_mos_node_impedance][8591]): r_mohm = 100, vchg = 8620, vbatt = 4216, batt_num = 2, iin = 1880\n",
+        "[10280.354009] [ERROR]: OPLUS_CHG[UFCS]([oplus_ufcs_get_mos_node_impedance][8591]): r_mohm = 109, vchg = 8690, vbatt = 4240, batt_num = 2, iin = 1920\n",
+        "[10281.445363] [ERROR]: OPLUS_CHG[UFCS]([oplus_ufcs_get_mos_node_impedance][8591]): r_mohm = 95, vchg = 8690, vbatt = 4254, batt_num = 2, iin = 1910\n",
+        // 33W third-party UFCS
+        "[10295.125368] [INFO]: OPLUS_CHG[ADSP]([handle_notification][3752]): PD_SOURCECAP_DONE\n",
+        "[10295.125739] [INFO]: OPLUS_CHG[ADSP]([oplus_get_max_current_from_fixed_pdo][1522]): SourceCap[0]: 0801912C, FixedSupply PDO V=5000 mV, I=3000 mA,UsbCommCapable=0, USBSuspendSupported:0\n",
+        "[10295.600413] [INFO]: OPLUS_CHG[UFCS]([oplus_ufcs_set_adapter_id][665]): set adapter_id=1\n",
+        "[10295.706111] [INFO]: OPLUS_CHG[UFCS]([oplus_ufcs_switch_get_pdo_and_powerbank_info][2929]): pdo[0]: voltage[5000-11000mV, step:10mV], current[500-3000mA, step:20mA]\n",
+        "[10295.706121] [INFO]: OPLUS_CHG[UFCS]([oplus_ufcs_switch_get_pdo_and_powerbank_info][2929]): pdo[1]: voltage[11000-20000mV, step:10mV], current[500-1650mA, step:20mA]\n",
+        "[10295.712693] [INFO]: OPLUS_CHG[TRACK]([oplus_chg_track_stats_emit_adapter][5092]): chg_stats_info adapter_stat type:general_record flag:AdapterInfo session:1798200984944 ts:1798200985461 stat[battery_type:silicon_p_770 power_mode:wired adapter_t:ufcs_vivo last_adapter_t:unknow adapter_id:0x1 power:33000 emark_power:0 match_power:0 dock_type: ufcs_emark:oplus=0,id=0x1,adapter_power=33000,emark_power=0 pps_adapter_info:]\n",
+        "[10299.544690] [ERROR]: OPLUS_CHG[UFCS]([oplus_ufcs_get_mos_node_impedance][8591]): r_mohm = 132, vchg = 8800, vbatt = 4268, batt_num = 2, iin = 2000\n",
+        "[10300.090132] [ERROR]: OPLUS_CHG[UFCS]([oplus_ufcs_get_mos_node_impedance][8591]): r_mohm = 136, vchg = 8800, vbatt = 4261, batt_num = 2, iin = 2030\n",
+        "[10301.724451] [ERROR]: OPLUS_CHG[UFCS]([oplus_ufcs_get_mos_node_impedance][8591]): r_mohm = 137, vchg = 8830, vbatt = 4275, batt_num = 2, iin = 2030\n",
+        // 55W third-party PPS
+        "[10330.418748] [INFO]: OPLUS_CHG[ADSP]([handle_notification][3752]): PD_SOURCECAP_DONE\n",
+        "[10330.419027] [INFO]: OPLUS_CHG[ADSP]([oplus_get_max_current_from_fixed_pdo][1522]): SourceCap[0]: 0801912C, FixedSupply PDO V=5000 mV, I=3000 mA,UsbCommCapable=0, USBSuspendSupported:0\n",
+        "[10331.009007] [INFO]: OPLUS_CHG[TRACK]([oplus_chg_track_stats_emit_adapter][5092]): chg_stats_info adapter_stat type:general_record flag:AdapterInfo session:1798201020226 ts:1798201020758 stat[battery_type:silicon_p_770 power_mode:wired adapter_t:pps last_adapter_t:unknow adapter_id:0x0 power:30000 emark_power:0 match_power:0 dock_type: ufcs_emark:oplus=0,id=0x0,adapter_power=0,emark_power=0 pps_adapter_info:]\n",
+        "[10331.591875] [ERROR]: OPLUS_CHG[PPS]([oplus_pps_switch_check_work][2158]): pdo[5]: voltage[5000-20000mV,  max current[5000mA]\n",
+        // 100W SVOOC (carrying stale pps_adapter_info from previous PPS charger!)
+        "[10355.417452] [INFO]: OPLUS_CHG[TRACK]([oplus_chg_track_stats_emit_adapter][5092]): chg_stats_info adapter_stat type:general_record flag:AdapterInfo session:1798201044708 ts:1798201045166 stat[battery_type:silicon_p_770 power_mode:wired adapter_t:dcp last_adapter_t:unknow adapter_id:0x0 power:10000 emark_power:0 match_power:0 dock_type: ufcs_emark:oplus=0,id=0x0,adapter_power=0,emark_power=0 pps_adapter_info:(0 5000mV 3000mA)(0 9000mV 3000mA)(0 12000mV 3000mA)(0 15000mV 3000mA)(0 20000mV 5000mA)(3 5000-20000mV 5000mA)]\n",
+        "[10356.959221] [INFO]: OPLUS_CHG[CPA]([oplus_cpa_get_adapter_power][2667]): cur_sid = 0x69006413\n",
+        "[10356.960076] [INFO]: OPLUS_CHG[TRACK]([oplus_chg_track_stats_emit_adapter][5092]): chg_stats_info adapter_stat type:general_record flag:AdapterInfo session:1798201044708 ts:1798201046709 stat[battery_type:silicon_p_770 power_mode:wired adapter_t:svooc last_adapter_t:unknow adapter_id:0x69 power:100000 emark_power:0 match_power:1 dock_type: ufcs_emark:oplus=0,id=0x0,adapter_power=0,emark_power=0 pps_adapter_info:(0 5000mV 3000mA)(0 9000mV 3000mA)(0 12000mV 3000mA)(0 15000mV 3000mA)(0 20000mV 5000mA)(3 5000-20000mV 5000mA)]\n",
+    );
+
+    // 1. First session (100W UFCS) when bounded before second session
+    let s1_raw: String = log_4proto
+        .lines()
+        .take(13)
+        .map(|l| format!("{}\n", l))
+        .collect();
+    let s1 = parse_dmesg_adv_info(&s1_raw, Some(10275.0));
+    assert!(s1.captured);
+    assert_eq!(s1.adapter_t, "ufcs_oplus");
+    assert_eq!(s1.adapter_id, "0x4642");
+    assert_eq!(s1.adapter_power_mw, 100_000);
+    assert_eq!(s1.match_power, Some(true));
+    assert_eq!(s1.emark_cable_type, "oplus");
+    assert_eq!(s1.emark_hw_ver, "170");
+    assert_eq!(s1.emark_curr_max_ma, 12_000);
+    assert_eq!(s1.emark_vol_max_mv, 20_000);
+    assert_eq!(s1.emark_power_mw, 132_000);
+    assert_eq!(s1.emark_raw, "0x2aa07d004b0");
+    assert_eq!(s1.ufcs_pdos.len(), 2);
+    // Low-iin samples (25@850mA, 176@1250mA) filtered out; median of [95, 100, 109] = 100
+    assert_eq!(s1.mos_r_mohm, Some(100));
+    assert_eq!(s1.mos_r_samples, 3);
+    assert!(!s1.serialize_kv().contains("SECRET123"));
+
+    // 2. Second session (33W UFCS): must NOT retain 100W EMark or 100W PDOs
+    let s2_raw: String = log_4proto
+        .lines()
+        .take(22)
+        .map(|l| format!("{}\n", l))
+        .collect();
+    let s2 = parse_dmesg_adv_info(&s2_raw, Some(10295.0));
+    assert_eq!(s2.adapter_t, "ufcs_vivo");
+    assert_eq!(s2.adapter_id, "0x1");
+    assert_eq!(s2.adapter_power_mw, 33_000);
+    assert_eq!(s2.match_power, Some(false));
+    assert_eq!(s2.emark_cable_type, "");
+    assert_eq!(s2.emark_power_mw, 0);
+    assert_eq!(s2.ufcs_pdos.len(), 2);
+    assert!(s2.ufcs_pdos[1].contains("11000-20000mV"));
+    assert_eq!(s2.pd_source_caps.len(), 1);
+    assert_eq!(s2.mos_r_mohm, Some(136));
+
+    // 3. Third session (55W PPS)
+    let s3_raw: String = log_4proto
+        .lines()
+        .take(26)
+        .map(|l| format!("{}\n", l))
+        .collect();
+    let s3 = parse_dmesg_adv_info(&s3_raw, Some(10330.0));
+    assert_eq!(s3.adapter_t, "pps");
+    assert_eq!(s3.pps_pdo_active, "pdo[5]: voltage[5000-20000mV, max current[5000mA]");
+    assert_eq!(s3.mos_r_mohm, None);
+
+    // 4. Fourth session (100W SVOOC): stale pps_adapter_info on dcp/svooc MUST be ignored!
+    let s4 = parse_dmesg_adv_info(log_4proto, None);
+    assert_eq!(s4.adapter_t, "svooc");
+    assert_eq!(s4.adapter_id, "0x69");
+    assert_eq!(s4.cur_sid, "0x69006413");
+    assert_eq!(s4.adapter_power_mw, 100_000);
+    assert_eq!(s4.match_power, Some(true));
+    assert!(s4.pps_pdos.is_empty(), "stale pps_adapter_info must not leak into SVOOC");
+    assert!(s4.ufcs_pdos.is_empty());
+    assert!(s4.emark_cable_type.is_empty());
+
+    // 5. KV round-trip & AdvCaptureTracker lifecycle + WebUI `adv_info`
+    let rt = AdvSessionInfo::parse_kv(&s1.serialize_kv());
+    assert_eq!(rt, s1);
+
+    let mut tr = AdvCaptureTracker::default();
+    assert_eq!(tr.observe(Some(false), 0, 1000, Some(10.0)), AdvCaptureAction::Clear);
+    assert_eq!(tr.observe(Some(false), 0, 1200, Some(10.2)), AdvCaptureAction::None);
+    assert_eq!(tr.observe(Some(true), 4, 2000, Some(11.0)), AdvCaptureAction::Clear);
+    assert_eq!(tr.observe(Some(true), 15, 2500, Some(11.5)), AdvCaptureAction::None);
+    assert_eq!(
+        tr.observe(Some(true), 15, 5500, Some(14.5)),
+        AdvCaptureAction::Capture {
+            plug_ktime_s: Some(11.0),
+            is_retry: false
+        }
+    );
+    tr.note_capture_result(15, 5500, &AdvSessionInfo::default());
+    assert_eq!(
+        tr.observe(Some(true), 15, 15_500, Some(24.5)),
+        AdvCaptureAction::Capture {
+            plug_ktime_s: Some(11.0),
+            is_retry: true
+        }
+    );
+    assert_eq!(tr.observe(Some(false), 0, 16_000, Some(25.0)), AdvCaptureAction::Clear);
+
+    let (base, env) = make_temp_env("adv_info_webui");
+    fs::write(env.session_adv_file(), s1.serialize_kv()).unwrap();
+    fs::write(env.ps_batt_dir.join("resistance"), "85000\n").unwrap();
+    fs::write(
+        env.vot_dir.join("UFCS_CURR/status"),
+        "UFCS_CURR: MAX_VOTER: en=1 v=9100\nUFCS_CURR: BASE_MAX_VOTER: en=1 v=9100\nUFCS_CURR: CABLE_MAX_VOTER: en=1 v=12000\n",
+    )
+    .unwrap();
+    let (rc, out) = dispatch_webui(&env, &["adv_info".into()]);
+    assert_eq!(rc, 0);
+    assert!(out.contains("RESULT=ok\n"), "{}", out);
+    assert!(out.contains("ADAPTER_T=ufcs_oplus\n"), "{}", out);
+    assert!(out.contains("EMARK_CURR_MAX_MA=12000\n"), "{}", out);
+    assert!(out.contains("BATT_RESISTANCE_RAW=85000\n"), "{}", out);
+    assert!(out.contains("CABLE_MAX_VOTER="), "{}", out);
+    assert!(out.contains("ADV_REFRESH_MISS=0\n"), "{}", out);
+    let _ = fs::remove_dir_all(base);
+}
+
+#[test]
+fn test_adv_info_audit_regressions_streaming_utf8_boundaries_and_tracker() {
+    use crate::adv_info::{
+        collect_oplus_dmesg_tail_from_reader, parse_dmesg_adv_info, AdvCaptureAction,
+        AdvCaptureTracker, AdvSessionInfo,
+    };
+    use std::io::Cursor;
+
+    // 1. P0 + P1 #2: >60,000 filler lines + invalid UTF-8 byte sequence must NOT drop latest handshake
+    let mut stream: Vec<u8> = Vec::with_capacity(2_500_000);
+    for i in 0..65_000u32 {
+        stream.extend_from_slice(format!("[{}.0] unrelated kernel log line\n", i).as_bytes());
+    }
+    stream.extend_from_slice(b"[65001.0] binary garbage \xff\xfe\x80 line\n");
+    stream.extend_from_slice(
+        b"<6>[65002.100] [INFO]: OPLUS_CHG[TRACK]([oplus_chg_track_handle_wired_type_info][11963]): battery_type:silicon_p, power_mode:wired, type:ufcs_oplus, adapter_id:0x4642, emark_power:132000, power:100000\n",
+    );
+    stream.extend_from_slice(
+        b"<3>[65002.200] [INFO]: OPLUS_CHG[UFCS]([oplus_ufcs_deal_emark_info][2456]): emark: cable_type=oplus, hw_ver=170, curr_max=12000 mA, vol_max=20000mv,\n",
+    );
+    stream.extend_from_slice(
+        b"[65003.000] [ERROR]: OPLUS_CHG[UFCS]([oplus_ufcs_get_mos_node_impedance][8591]): r_mohm = 99, min_iin = 2500\n",
+    );
+    stream.extend_from_slice(
+        b"[65003.500] [ERROR]: OPLUS_CHG[UFCS]([oplus_ufcs_get_mos_node_impedance][8591]): r_mohm = 112, min_iin = 500, iin = 2200\n",
+    );
+    stream.extend_from_slice(
+        b"[65004.000] [INFO]: OPLUS_CHG[UFCS]([oplus_ufcs_set_adapter_id][665]): set adapter_id=0\n",
+    );
+    let tail = collect_oplus_dmesg_tail_from_reader(Cursor::new(stream));
+    assert!(tail.contains("ufcs_oplus"), "{}", tail);
+    assert!(tail.contains("adapter_id=0"), "{}", tail);
+
+    // Strip final reset line to check field boundary & <6> ktime & lowercase mv & missing iin
+    let pre_reset: String = tail
+        .lines()
+        .take(tail.lines().count() - 1)
+        .map(|l| format!("{}\n", l))
+        .collect();
+    let parsed = parse_dmesg_adv_info(&pre_reset, Some(65002.0));
+    assert_eq!(parsed.adapter_t, "ufcs_oplus", "must not match battery_type:");
+    assert_eq!(parsed.adapter_power_mw, 100_000, "must not match emark_power:");
+    assert_eq!(parsed.emark_power_mw, 132_000);
+    assert_eq!(parsed.emark_vol_max_mv, 20_000, "lowercase mv must parse");
+    // Missing `iin =` sample (r=99, only min_iin=2500) MUST be rejected; only r=112@iin=2200 kept
+    assert_eq!(parsed.mos_r_mohm, Some(112));
+    assert_eq!(parsed.mos_r_samples, 1);
+
+    // Trailing `set adapter_id=0` clears UFCS sessions (`ufcs_oplus`/`ufcs_vivo`) completely
+    let after_reset = parse_dmesg_adv_info(&tail, Some(65002.0));
+    assert!(!after_reset.captured);
+    assert!(after_reset.session_id.is_empty());
+    assert!(after_reset.adapter_t.is_empty());
+
+    // P1-2: Trailing UFCS `adapter_id=0` must NOT wipe an already-parsed PPS or SVOOC session
+    let pps_with_ufcs_zero = concat!(
+        "[70001.000] [INFO]: OPLUS_CHG[TRACK]([oplus_chg_track_stats_emit_adapter][5092]): ",
+        "chg_stats_info adapter_stat type:general_record flag:AdapterInfo session:1798209677243 ts:1798209677778 ",
+        "stat[battery_type:silicon_p_770 power_mode:wired adapter_t:pps last_adapter_t:unknow ",
+        "adapter_id:0x0 power:30000 emark_power:0 match_power:0 dock_type: ",
+        "ufcs_emark:oplus=0,id=0x0,adapter_power=0,emark_power=0 ",
+        "pps_adapter_info:(3 5000-20000mV 5000mA)]\n",
+        "[70002.000] [INFO]: OPLUS_CHG[UFCS]([oplus_ufcs_set_adapter_id][665]): set adapter_id=0\n",
+    );
+    let pps_kept = parse_dmesg_adv_info(pps_with_ufcs_zero, Some(70000.0));
+    assert!(pps_kept.captured);
+    assert_eq!(pps_kept.adapter_t, "pps");
+    assert_eq!(pps_kept.pps_pdos.len(), 1);
+
+    let svooc_with_ufcs_zero = concat!(
+        "[70011.000] [INFO]: OPLUS_CHG[TRACK]([oplus_chg_track_stats_emit_adapter][5092]): ",
+        "chg_stats_info adapter_stat type:general_record flag:AdapterInfo session:1798209157222 ts:1798209157500 ",
+        "stat[battery_type:silicon_p_770 power_mode:wired adapter_t:svooc last_adapter_t:unknow ",
+        "adapter_id:0x69 power:100000 emark_power:0 match_power:1 dock_type: ",
+        "ufcs_emark:oplus=0,id=0x0,adapter_power=0,emark_power=0 pps_adapter_info:]\n",
+        "[70012.000] [INFO]: OPLUS_CHG[UFCS]([oplus_ufcs_set_adapter_id][665]): set adapter_id=0\n",
+    );
+    let svooc_kept = parse_dmesg_adv_info(svooc_with_ufcs_zero, Some(70010.0));
+    assert!(svooc_kept.captured);
+    assert_eq!(svooc_kept.adapter_t, "svooc");
+    assert_eq!(svooc_kept.adapter_id, "0x69");
+
+    // 2. P1 #8 + P2 #7 + P2-4 cold-start preserve + P1-1 PD(6)->PPS/UFCS keep plug_ktime_s
+    let mut tr = AdvCaptureTracker::default();
+    // Cold startup while already online must NOT clear existing `.session_adv`
+    assert_eq!(tr.observe(Some(true), 15, 1000, Some(10.0)), AdvCaptureAction::None);
+    assert_eq!(
+        tr.observe(Some(true), 15, 4500, Some(13.5)),
+        AdvCaptureAction::Capture { plug_ktime_s: None, is_retry: false }
+    );
+    // Transient sysfs glitch `None` -> must return None and preserve online state
+    assert_eq!(tr.observe(None, 0, 5000, Some(14.0)), AdvCaptureAction::None);
+    assert_eq!(tr.observe(Some(true), 15, 5500, Some(14.5)), AdvCaptureAction::None);
+    // Drop to 5V DCP then back to UFCS re-arms capture
+    assert_eq!(tr.observe(Some(true), 4, 6000, Some(15.0)), AdvCaptureAction::None);
+    assert_eq!(tr.observe(Some(true), 15, 6500, Some(15.5)), AdvCaptureAction::None);
+    assert_eq!(
+        tr.observe(Some(true), 15, 9600, Some(18.6)),
+        AdvCaptureAction::Capture { plug_ktime_s: Some(15.0), is_retry: false }
+    );
+    // Real unplug -> plug clears cache, and PD(6) -> PPS(8) preserves original plug_ktime_s!
+    let mut tr_pd = AdvCaptureTracker::default();
+    let _ = tr_pd.observe(Some(false), 0, 100, Some(1.0));
+    assert_eq!(tr_pd.observe(Some(true), 6, 1000, Some(20.0)), AdvCaptureAction::Clear);
+    assert_eq!(tr_pd.observe(Some(true), 8, 3000, Some(22.0)), AdvCaptureAction::None);
+    assert_eq!(
+        tr_pd.observe(Some(true), 8, 6100, Some(25.1)),
+        AdvCaptureAction::Capture { plug_ktime_s: Some(20.0), is_retry: false }
+    );
+    // PD(6) -> UFCS(15) likewise preserves original plug_ktime_s
+    let mut tr_pd_u = AdvCaptureTracker::default();
+    let _ = tr_pd_u.observe(Some(false), 0, 100, Some(1.0));
+    assert_eq!(tr_pd_u.observe(Some(true), 6, 1000, Some(30.0)), AdvCaptureAction::Clear);
+    assert_eq!(tr_pd_u.observe(Some(true), 15, 3200, Some(32.2)), AdvCaptureAction::None);
+    assert_eq!(
+        tr_pd_u.observe(Some(true), 15, 6300, Some(35.3)),
+        AdvCaptureAction::Capture { plug_ktime_s: Some(30.0), is_retry: false }
+    );
+    // SVOOC retries once when first capture missed
+    let mut tr_sv = AdvCaptureTracker::default();
+    let _ = tr_sv.observe(Some(false), 0, 100, Some(1.0));
+    let _ = tr_sv.observe(Some(true), 14, 1000, Some(2.0));
+    let _ = tr_sv.observe(Some(true), 14, 4100, Some(5.1));
+    tr_sv.note_capture_result(14, 4100, &AdvSessionInfo::default());
+    assert_eq!(
+        tr_sv.observe(Some(true), 14, 14_200, Some(15.2)),
+        AdvCaptureAction::Capture { plug_ktime_s: Some(2.0), is_retry: true }
+    );
+
+    // Service handoff (`with_initial_plug_ktime`): fresh `cvchg run` clears stale cache on tick 1
+    // and anchors `plug_ktime_s` so prior charger dmesg never bleeds into the new session!
+    let mut tr_handoff = AdvCaptureTracker::with_initial_plug_ktime(Some(500.0));
+    assert_eq!(
+        tr_handoff.observe(Some(true), 4, 1000, Some(503.0)),
+        AdvCaptureAction::Clear
+    );
+    assert_eq!(
+        tr_handoff.observe(Some(true), 15, 1500, Some(503.5)),
+        AdvCaptureAction::None
+    );
+    assert_eq!(
+        tr_handoff.observe(Some(true), 15, 4600, Some(506.6)),
+        AdvCaptureAction::Capture {
+            plug_ktime_s: Some(500.0),
+            is_retry: false
+        }
+    );
+    // TIMER_RESET renegotiation preserves original plug_ktime_s so plug-in EMark/SourceCap survive
+    tr_handoff.schedule_renegotiation(10_000, Some(600.0), 15);
+    assert_eq!(
+        tr_handoff.observe(Some(true), 15, 13_100, Some(603.1)),
+        AdvCaptureAction::Capture {
+            plug_ktime_s: Some(500.0),
+            is_retry: false
+        }
+    );
+
+    // Same-session merge_missing_from preserves rotated-out EMark/PD caps, refuses cross-session merge
+    let prior = AdvSessionInfo {
+        captured: true,
+        session_id: "s1".to_string(),
+        plug_ktime_ms: 500_000,
+        adapter_t: "ufcs_oplus".to_string(),
+        adapter_id: "0x4642".to_string(),
+        emark_cable_type: "oplus".to_string(),
+        emark_curr_max_ma: 12_000,
+        pd_source_caps: vec!["SourceCap[0]: 5000mV / 3000mA".to_string()],
+        ..Default::default()
+    };
+    let mut post_tr = AdvSessionInfo {
+        captured: true,
+        plug_ktime_ms: 500_000,
+        mos_r_mohm: Some(98),
+        mos_r_samples: 3,
+        mos_r_last_iin_ma: 2500,
+        ..Default::default()
+    };
+    post_tr.merge_missing_from(&prior);
+    assert_eq!(post_tr.adapter_t, "ufcs_oplus");
+    assert_eq!(post_tr.emark_cable_type, "oplus");
+    assert_eq!(post_tr.pd_source_caps.len(), 1);
+    assert_eq!(post_tr.mos_r_mohm, Some(98));
+
+    let mut other_plug = AdvSessionInfo {
+        captured: true,
+        plug_ktime_ms: 600_000,
+        adapter_t: "dcp".to_string(),
+        ..Default::default()
+    };
+    other_plug.merge_missing_from(&prior);
+    assert!(other_plug.emark_cable_type.is_empty());
+    assert!(other_plug.pd_source_caps.is_empty());
+
+    // Unplugged `webui adv_info` must fail-closed (CAPTURED=0) even if stale `.session_adv` exists
+    let (ubase, uenv) = make_temp_env("adv_info_unplugged");
+    fs::write(&uenv.usb_online_file, "0\n").unwrap();
+    fs::write(uenv.session_adv_file(), prior.serialize_kv()).unwrap();
+    let (rc_u, out_u) = dispatch_webui(&uenv, &["adv_info".into()]);
+    assert_eq!(rc_u, 0);
+    assert!(out_u.contains("ONLINE=0\n"), "{}", out_u);
+    assert!(out_u.contains("CAPTURED=0\n"), "{}", out_u);
+    assert!(!out_u.contains("ufcs_oplus"), "{}", out_u);
+    let _ = fs::remove_dir_all(ubase);
+
+    // 3. P2 #9: ACTIVE_CSV rejects any value containing `/` or `\`
+    let (base, env) = make_temp_env("active_csv_slash");
+    fs::write(&env.proc_modules, "").unwrap();
+    fs::write(env.state_file(), "PHASE=engaged\nCSV_FILE=../cvchg-run-123.csv\n").unwrap();
+    let (rc, st) = dispatch_webui(&env, &["status".into()]);
+    assert_eq!(rc, 0);
+    assert!(st.contains("ACTIVE_CSV=\n"), "{}", st);
+    let _ = fs::remove_dir_all(base);
+
+    // 4. Real-device clock check: uptime_secs() reads CLOCK_MONOTONIC (matches dmesg printk),
+    // never exceeding /proc/uptime (CLOCK_BOOTTIME) plus a small rounding margin.
+    let mono = crate::sys::uptime_secs().expect("CLOCK_MONOTONIC uptime_secs");
+    assert!(mono >= 0.0);
+    if let Ok(proc_up) = fs::read_to_string("/proc/uptime") {
+        if let Some(boottime) = proc_up
+            .split_whitespace()
+            .next()
+            .and_then(|s| s.parse::<f64>().ok())
+        {
+            assert!(
+                mono <= boottime + 1.0,
+                "mono={} should not exceed boottime={}",
+                mono,
+                boottime
+            );
+        }
+    }
 }
 

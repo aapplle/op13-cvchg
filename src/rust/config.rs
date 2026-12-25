@@ -24,6 +24,13 @@ pub struct ConfError {
 pub struct Config {
     pub thermal_target: i64,
     pub derate_floor_ma: i64,
+    pub night_thermal_enable: u8,
+    /// Night thermal window start in local `HHMM` (e.g. `2300` = `23:00`).
+    pub night_thermal_start: i64,
+    /// Night thermal window end in local `HHMM` (e.g. `700` = `07:00`). Supports cross-midnight.
+    pub night_thermal_end: i64,
+    /// Independent night closed-loop thermal equilibrium target (`0.1°C`, e.g. `380` = `38.0°C`).
+    pub night_thermal_target: i64,
     pub shell_temp_inject: u8,
     pub shell_temp_inject_val: i64,
     pub bypass_force_buck: u8,
@@ -84,6 +91,31 @@ impl Default for Config {
     }
 }
 
+/// Valid local wall-clock `HHMM` (`0000..=2359` with minutes `00..=59`).
+pub const fn is_valid_hhmm(v: i64) -> bool {
+    v >= 0 && v <= 2359 && (v % 100) < 60
+}
+
+/// Pure check whether local wall-clock `HHMM` falls in `[start_hhmm, end_hhmm)` (supports cross-midnight).
+/// Returns `false` if `hhmm` is `None` (early-boot unlocked timezone), invalid, or `start == end`.
+pub const fn is_night_window(hhmm: Option<u16>, start_hhmm: i64, end_hhmm: i64) -> bool {
+    let Some(now_u16) = hhmm else {
+        return false;
+    };
+    let now = now_u16 as i64;
+    if !is_valid_hhmm(now) || !is_valid_hhmm(start_hhmm) || !is_valid_hhmm(end_hhmm) {
+        return false;
+    }
+    if start_hhmm == end_hhmm {
+        return false;
+    }
+    if start_hhmm < end_hhmm {
+        now >= start_hhmm && now < end_hhmm
+    } else {
+        now >= start_hhmm || now < end_hhmm
+    }
+}
+
 impl Config {
     /// Single source of truth for per-device default configuration derived from `DevicePolicy`.
     pub fn default_for(policy: &DevicePolicy) -> Self {
@@ -98,6 +130,10 @@ impl Config {
         Self {
             thermal_target: 450,
             derate_floor_ma: 910,
+            night_thermal_enable: 0,
+            night_thermal_start: 2300,
+            night_thermal_end: 700,
+            night_thermal_target: 380,
             shell_temp_inject: 1,
             shell_temp_inject_val: 360,
             bypass_force_buck: 0,
@@ -195,6 +231,10 @@ impl Config {
             "LADDER_HOOK_ENABLE" => self.ladder_hook_enable = parse_bool(val)?,
             "SHELL_TEMP_INJECT" => self.shell_temp_inject = parse_bool(val)?,
             "BYPASS_FORCE_BUCK" => self.bypass_force_buck = parse_bool(val)?,
+            "NIGHT_THERMAL_ENABLE" => self.night_thermal_enable = parse_bool(val)?,
+            "NIGHT_THERMAL_START" => self.night_thermal_start = parse_num(val)?,
+            "NIGHT_THERMAL_END" => self.night_thermal_end = parse_num(val)?,
+            "NIGHT_THERMAL_TARGET" => self.night_thermal_target = parse_num(val)?,
             "THERMAL_TARGET" => self.thermal_target = parse_num(val)?,
             "DERATE_FLOOR_MA" => self.derate_floor_ma = parse_num(val)?,
             "SHELL_TEMP_INJECT_VAL" => self.shell_temp_inject_val = parse_num(val)?,
@@ -309,6 +349,23 @@ impl Config {
         }
         if !(300..=2000).contains(&self.derate_floor_ma) {
             self.derate_floor_ma = 910;
+        }
+        if self.night_thermal_enable > 1 {
+            self.night_thermal_enable = 0;
+        }
+        if !is_valid_hhmm(self.night_thermal_start) {
+            self.night_thermal_start = 2300;
+        }
+        if !is_valid_hhmm(self.night_thermal_end) {
+            self.night_thermal_end = 700;
+        }
+        if self.night_thermal_start == self.night_thermal_end {
+            self.night_thermal_enable = 0;
+            self.night_thermal_start = 2300;
+            self.night_thermal_end = 700;
+        }
+        if !(300..=max_engage_t).contains(&self.night_thermal_target) {
+            self.night_thermal_target = 380;
         }
         if self.shell_temp_inject > 1 {
             self.shell_temp_inject = 1;
@@ -519,6 +576,21 @@ impl Config {
         if !(300..=2000).contains(&self.derate_floor_ma) {
             return err("invalid_value", "DERATE_FLOOR_MA");
         }
+        if self.night_thermal_enable > 1 {
+            return err("invalid_value", "NIGHT_THERMAL_ENABLE");
+        }
+        if !is_valid_hhmm(self.night_thermal_start) {
+            return err("invalid_value", "NIGHT_THERMAL_START");
+        }
+        if !is_valid_hhmm(self.night_thermal_end) {
+            return err("invalid_value", "NIGHT_THERMAL_END");
+        }
+        if self.night_thermal_enable == 1 && self.night_thermal_start == self.night_thermal_end {
+            return err("invalid_value", "NIGHT_THERMAL_WINDOW");
+        }
+        if !(300..=max_engage_t).contains(&self.night_thermal_target) {
+            return err("invalid_value", "NIGHT_THERMAL_TARGET");
+        }
         if !(350..=450).contains(&self.shell_temp_inject_val) {
             return err("invalid_value", "SHELL_TEMP_INJECT_VAL");
         }
@@ -622,11 +694,23 @@ impl Config {
         self.validate_for(&DevicePolicy::op13_baseline())
     }
 
+    pub const fn effective_thermal_target(&self, night_active: bool) -> i64 {
+        if self.night_thermal_enable == 1 && night_active {
+            self.night_thermal_target
+        } else {
+            self.thermal_target
+        }
+    }
+
     pub fn emit_cfg_kv(&self) -> String {
-        let mut s = String::with_capacity(1152);
-        let pairs: [(&str, i64); 48] = [
+        let mut s = String::with_capacity(1280);
+        let pairs: [(&str, i64); 52] = [
             ("CFG_THERMAL_TARGET", self.thermal_target),
             ("CFG_DERATE_FLOOR_MA", self.derate_floor_ma),
+            ("CFG_NIGHT_THERMAL_ENABLE", self.night_thermal_enable as i64),
+            ("CFG_NIGHT_THERMAL_START", self.night_thermal_start),
+            ("CFG_NIGHT_THERMAL_END", self.night_thermal_end),
+            ("CFG_NIGHT_THERMAL_TARGET", self.night_thermal_target),
             ("CFG_SHELL_TEMP_INJECT", self.shell_temp_inject as i64),
             ("CFG_SHELL_TEMP_INJECT_VAL", self.shell_temp_inject_val),
             ("CFG_BYPASS_FORCE_BUCK", self.bypass_force_buck as i64),
@@ -969,6 +1053,11 @@ pub fn render_default_conf_for_policy(policy: &DevicePolicy) -> String {
          # THERMAL_TARGET: 目标温度（0.1°C；450=45.0°C；本机范围 300..{max_t}）\n\
          THERMAL_TARGET={thermal_target}\n\
          # DERATE_FLOOR_MA={derate_floor_ma}  # 温控允许的最低电流上限（mA；范围 300..2000）\n\
+         # 夜间温控（默认关闭，仅切换目标平衡温度，其余护栏与日常一致；支持跨午夜，HHMM 格式）\n\
+         # NIGHT_THERMAL_ENABLE={night_thermal_enable}\n\
+         # NIGHT_THERMAL_START={night_thermal_start}\n\
+         # NIGHT_THERMAL_END={night_thermal_end}\n\
+         # NIGHT_THERMAL_TARGET={night_thermal_target}  # 夜间目标平衡温度（0.1°C；380=38.0°C；范围 300..{max_t}）\n\
          \n\
          # ---- 协议使能开关（1=启用并接入加速，0=禁用协议；三者不可全关，切换后需重新拔插生效）----\n\
          UFCS_ENABLE={ufcs_enable}\n\
@@ -1055,6 +1144,10 @@ pub fn render_default_conf_for_policy(policy: &DevicePolicy) -> String {
         policy.fv_default.0,
         thermal_target = cfg.thermal_target,
         derate_floor_ma = cfg.derate_floor_ma,
+        night_thermal_enable = cfg.night_thermal_enable,
+        night_thermal_start = cfg.night_thermal_start,
+        night_thermal_end = cfg.night_thermal_end,
+        night_thermal_target = cfg.night_thermal_target,
         ufcs_enable = cfg.ufcs_enable,
         vooc_enable = cfg.vooc_enable,
         pps_enable = cfg.pps_enable,

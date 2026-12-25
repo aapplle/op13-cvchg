@@ -2,6 +2,7 @@
 // cvchg — Oplus-family multi-device constant-voltage charging controller (Rust).
 // Architecture inspired by mingzun09/op13-cvchg (GPL-2.0-only).
 
+mod adv_info;
 mod bundle;
 mod config;
 mod control;

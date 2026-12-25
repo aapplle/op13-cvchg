@@ -383,6 +383,8 @@ struct SimScenario {
     svooc_stat: Option<SvoocStat>,
     /// When true, simulates battery protection-board `T_FG` I²R self-heating & read-only `tfg_stat`.
     tfg_model: bool,
+    /// Optional simulated night thermal window `[start_s, end_s)` in simulation seconds.
+    night_window_s: Option<(f64, f64)>,
     cfg_override: Option<Config>,
     adapter: AdapterProfile,
     thermal_cfg: ThermalPlantConfig,
@@ -412,6 +414,7 @@ impl SimScenario {
             warm_stat: None,
             svooc_stat: None,
             tfg_model: false,
+            night_window_s: None,
             cfg_override: None,
             adapter: AdapterProfile::standard(proto),
             thermal_cfg: ThermalPlantConfig::default(),
@@ -436,6 +439,10 @@ struct SimReport {
     tfg_over_80c_ticks: usize,
     peak_bus_ma: i64,
     min_engaged_target_ma: i64,
+    night_min_target_ma: i64,
+    night_max_target_ma: i64,
+    post_night_peak_target_ma: i64,
+    night_thermal_switches: usize,
     ramp_to_80pct_cap_s: Option<f64>,
     engage_count: usize,
     reengage_count: usize,
@@ -1052,6 +1059,9 @@ fn run_closed_loop_sim(sc: &SimScenario) -> SimReport {
             None
         };
 
+        let night_active = sc
+            .night_window_s
+            .is_some_and(|(s, e)| sim_s >= s && sim_s < e);
         let obs = TickObs {
             now_ms,
             usb_online: Some(usb_on),
@@ -1069,6 +1079,7 @@ fn run_closed_loop_sim(sc: &SimScenario) -> SimReport {
             ht_hold_exists: ht_hold_file,
             kernel_safety: ks,
             health: None,
+            night_active,
         };
 
         let pre_eff_cap = engine.effective_cap_ma();
@@ -1195,7 +1206,9 @@ fn run_closed_loop_sim(sc: &SimScenario) -> SimReport {
                         _ => {}
                     },
                     TickEvent::Log(msg) => {
-                        if msg.starts_with("ENGAGE ") {
+                        if msg.starts_with("NIGHT_THERMAL ") {
+                            rep.night_thermal_switches += 1;
+                        } else if msg.starts_with("ENGAGE ") {
                             rep.engage_count += 1;
                             if engage_start_s.is_none() {
                                 *engage_start_s = Some(sim_s);
@@ -1241,6 +1254,14 @@ fn run_closed_loop_sim(sc: &SimScenario) -> SimReport {
             let ibus = engine.ibat_ibus().0;
             rep.peak_bus_ma = rep.peak_bus_ma.max(ibus);
             rep.min_engaged_target_ma = rep.min_engaged_target_ma.min(a.target.0);
+            if night_active {
+                if rep.night_min_target_ma == 0 || a.target.0 < rep.night_min_target_ma {
+                    rep.night_min_target_ma = a.target.0;
+                }
+                rep.night_max_target_ma = rep.night_max_target_ma.max(a.target.0);
+            } else if sc.night_window_s.is_some_and(|(_, e)| sim_s >= e) {
+                rep.post_night_peak_target_ma = rep.post_night_peak_target_ma.max(a.target.0);
+            }
             if rep.ramp_to_80pct_cap_s.is_none() && eff_cap > 0 {
                 if let Some(t0) = engage_start_s {
                     if ibus >= eff_cap * 80 / 100 {
@@ -2529,4 +2550,82 @@ fn sim_31_pms110_ufcs_pr_full_table_ladder_and_boundaries() {
     let rep_op13 = run_closed_loop_sim(&sc_op13);
     assert!(rep_op13.saw_ladder_hook_on);
     assert!(!rep_op13.saw_ladder_all_rows, "non-PR PJZ110 must never arm AllRows(2)");
+}
+
+#[test]
+fn sim_cv_steady_screen_off_load_no_thermal_ratchet() {
+    // High-SOC CV session sitting right at `THERMAL_TARGET=38.0°C` with repeated screen-off
+    // background load spikes: must NOT ratchet thermal ceiling down to floor (910mA).
+    let pol = DevicePolicy::op13_baseline();
+    let mut cfg = Config::default_for(&pol);
+    cfg.thermal_target = 380;
+    cfg.night_thermal_enable = 0;
+
+    let mut sc = SimScenario::base_op13(15, 100_000);
+    sc.start_soc = 88.0;
+    sc.start_temp_01c = 380.0;
+    sc.ambient_temp_01c = 378.0;
+    sc.duration_s = 180.0;
+    sc.cfg_override = Some(cfg);
+    for burst_start in [30.0, 60.0, 90.0, 120.0] {
+        sc.disturbances.push(SimDisturbance {
+            start_s: burst_start,
+            end_s: burst_start + 4.0,
+            kind: DisturbanceKind::ScreenLoad {
+                i_sys_cell_ma: 1600.0,
+                led_on: false,
+            },
+        });
+    }
+    let rep = run_closed_loop_sim(&sc);
+    assert_eq!(rep.failsafe_events, 0, "rep={:?}", rep);
+    assert!(
+        rep.min_engaged_target_ma > 1000,
+        "steady CV screen-off load spikes must not ratchet target down to floor (min={})",
+        rep.min_engaged_target_ma
+    );
+}
+
+#[test]
+fn sim_33_night_thermal_schedule_day_night_day_closed_loop() {
+    // Full closed-loop physics verification of day -> night -> day thermal target transitions:
+    // 1) Starts daytime (`45.0°C`) at 39.5°C and ramps toward 9100mA;
+    // 2) Enters night window (`38.0°C`) at t=120s without dropping ActiveSession, smoothly derating
+    //    well below daytime current while holding zero failsafe/overvolt events;
+    // 3) Exits night window back to `45.0°C` at t=360s and smoothly recovers current upward.
+    let pol = DevicePolicy::op13_baseline();
+    let mut cfg = Config::default_for(&pol);
+    cfg.thermal_target = 450;
+    cfg.night_thermal_enable = 1;
+    cfg.night_thermal_target = 380;
+
+    let mut sc = SimScenario::base_op13(15, 100_000);
+    sc.start_soc = 25.0;
+    sc.start_temp_01c = 395.0;
+    sc.ambient_temp_01c = 300.0;
+    sc.duration_s = 540.0;
+    sc.night_window_s = Some((120.0, 360.0));
+    sc.cfg_override = Some(cfg);
+
+    let rep = run_closed_loop_sim(&sc);
+    assert_eq!(rep.failsafe_events, 0, "rep={:?}", rep);
+    assert_eq!(rep.engage_count, 1, "day->night->day must stay in one ActiveSession: {:?}", rep);
+    assert_eq!(rep.night_thermal_switches, 2, "expected 2 NIGHT_THERMAL edges (enter+exit): {:?}", rep);
+    assert!(
+        rep.peak_bus_ma >= 7000,
+        "daytime ramp should reach high power before night window, peak={}",
+        rep.peak_bus_ma
+    );
+    assert!(
+        rep.night_min_target_ma > 0 && rep.night_min_target_ma + 1500 <= rep.peak_bus_ma,
+        "night 38.0C target must derate substantially below daytime peak: night_min={} peak={}",
+        rep.night_min_target_ma,
+        rep.peak_bus_ma
+    );
+    assert!(
+        rep.post_night_peak_target_ma >= rep.night_min_target_ma + 800,
+        "exiting night window back to 45.0C must recover current upward: night_min={} post_peak={}",
+        rep.night_min_target_ma,
+        rep.post_night_peak_target_ma
+    );
 }

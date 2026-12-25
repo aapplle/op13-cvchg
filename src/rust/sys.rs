@@ -432,6 +432,10 @@ impl SysEnv {
     pub fn ko_last_err_file(&self) -> PathBuf {
         self.log_dir.join(".ko_last_err")
     }
+
+    pub fn session_adv_file(&self) -> PathBuf {
+        self.log_dir.join(".session_adv")
+    }
 }
 
 fn first_existing_candidate<P: AsRef<Path>>(candidates: &[P]) -> Option<PathBuf> {
@@ -500,6 +504,8 @@ pub struct BatteryLog {
     pub vooc_started: Option<bool>,
     pub vooc_charging: Option<bool>,
     pub vooc_online_keep: Option<bool>,
+    pub vooc_sid: Option<u64>,
+    pub adapter_id: Option<u64>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -685,7 +691,24 @@ fn probe_local_tz_offset(now: i64) -> (i64, bool) {
     if let Ok(out) = Command::new(find_cmd("date")).arg("+%z").output() {
         if out.status.success() {
             if let Some(off) = parse_tz_offset_hhmm(&String::from_utf8_lossy(&out.stdout)) {
-                return (off, off != 0 || has_tz_env || has_etc_localtime);
+                // On genuine UTC+0 regions without `TZ`/`/etc/localtime`, confirm readiness via
+                // Android `persist.sys.timezone` or `sys.boot_completed=1` so night mode still works.
+                let sys_tz_ready = off != 0
+                    || has_tz_env
+                    || has_etc_localtime
+                    || Command::new(find_cmd("getprop"))
+                        .arg("persist.sys.timezone")
+                        .output()
+                        .ok()
+                        .filter(|o| o.status.success())
+                        .is_some_and(|o| !String::from_utf8_lossy(&o.stdout).trim().is_empty())
+                    || Command::new(find_cmd("getprop"))
+                        .arg("sys.boot_completed")
+                        .output()
+                        .ok()
+                        .filter(|o| o.status.success())
+                        .is_some_and(|o| String::from_utf8_lossy(&o.stdout).trim() == "1");
+                return (off, sys_tz_ready);
             }
         }
     }
@@ -770,6 +793,51 @@ pub fn format_ymd_hms() -> String {
 pub fn format_compact_ts() -> String {
     let (y, mo, d, h, mi, s) = unix_to_civil_with_offset(epoch_secs(), local_tz_offset_secs());
     format!("{:04}{:02}{:02}-{:02}{:02}{:02}", y, mo, d, h, mi, s)
+}
+
+/// Read Linux `CLOCK_MONOTONIC` kernel awake uptime in seconds (matches `dmesg` `[ts]` prefix,
+/// unlike `/proc/uptime` which exposes `CLOCK_BOOTTIME` including deep-sleep suspend time).
+#[cfg(target_os = "linux")]
+pub fn uptime_secs() -> Option<f64> {
+    #[repr(C)]
+    struct Timespec {
+        tv_sec: i64,
+        tv_nsec: i64,
+    }
+    extern "C" {
+        fn clock_gettime(clk_id: i32, tp: *mut Timespec) -> i32;
+    }
+    const CLOCK_MONOTONIC: i32 = 1;
+    let mut ts = Timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    let rc = unsafe { clock_gettime(CLOCK_MONOTONIC, &mut ts) };
+    if rc != 0 || ts.tv_sec < 0 || !(0..1_000_000_000).contains(&ts.tv_nsec) {
+        return None;
+    }
+    Some(ts.tv_sec as f64 + (ts.tv_nsec as f64) * 1e-9)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn uptime_secs() -> Option<f64> {
+    None
+}
+
+/// Return local wall-clock `HHMM` (e.g. `2315` for `23:15`) only when timezone offset is locked
+/// (or explicitly overridden via `CVCHG_TZ_OFFSET_SECS`). Returns `None` during early boot before
+/// timezone is confirmed so schedule-based features fail safe to daytime defaults.
+pub fn local_hhmm_if_locked() -> Option<u16> {
+    let override_ok = std::env::var("CVCHG_TZ_OFFSET_SECS")
+        .ok()
+        .and_then(|s| parse_i64_strict(&s))
+        .is_some_and(|n| (-50400..=50400).contains(&n));
+    let off = local_tz_offset_secs();
+    if !override_ok && !LOCAL_TZ_LOCKED.load(Ordering::Acquire) {
+        return None;
+    }
+    let (_, _, _, h, mi, _) = unix_to_civil_with_offset(epoch_secs(), off);
+    Some((h * 100 + mi) as u16)
 }
 
 pub fn chmod_mode(path: &Path, mode: u32) {
@@ -1592,6 +1660,22 @@ pub fn read_battery_log(env: &SysEnv) -> Option<BatteryLog> {
         vooc_started: opt_bool("vooc_started"),
         vooc_charging: opt_bool("vooc_charging"),
         vooc_online_keep: opt_bool("vooc_online_keep"),
+        vooc_sid: {
+            let v = get("vooc_sid");
+            v.strip_prefix("0x")
+                .or_else(|| v.strip_prefix("0X"))
+                .and_then(|h| u64::from_str_radix(h, 16).ok())
+                .or_else(|| parse_u64_strict(v))
+                .filter(|&n| n != 0)
+        },
+        adapter_id: {
+            let v = get("adapter_id");
+            v.strip_prefix("0x")
+                .or_else(|| v.strip_prefix("0X"))
+                .and_then(|h| u64::from_str_radix(h, 16).ok())
+                .or_else(|| parse_u64_strict(v))
+                .filter(|&n| n != 0)
+        },
     })
 }
 
