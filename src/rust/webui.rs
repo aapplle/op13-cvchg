@@ -224,7 +224,10 @@ pub fn cmd_status(env: &SysEnv) -> String {
         ))
     };
     let hook_full = read_hook("full_hook");
-    let hook_ladder = read_hook("ladder_hook");
+    let hook_ladder = crate::control::LadderMode::from_kernel_str(
+        &read_trimmed(&env.cvchg_param_dir.join("ladder_hook")).unwrap_or_default(),
+    )
+    .as_u8();
     let hook_warm = read_hook("warm_hook");
     let hook_pdo = read_hook("pdo_hook");
     let hook_svooc_full = read_hook("svooc_full_hook");
@@ -696,6 +699,7 @@ pub fn cmd_status(env: &SysEnv) -> String {
     ));
     out.push_str("POLICY_TERM_CURR_SCOPE=bus_11v\n");
     out.push_str(&format!("CAPS_UFCS={}\n", u8::from(caps.has_ufcs_curr)));
+    out.push_str(&format!("CAPS_UFCS_PR={}\n", u8::from(caps.has_ufcs_pr)));
     out.push_str(&format!("CAPS_PPS={}\n", u8::from(caps.has_pps_curr)));
     out.push_str(&format!("CAPS_VOOC_CURR={}\n", u8::from(caps.has_vooc_curr)));
     out.push_str(&format!(

@@ -67,17 +67,18 @@ pub use thermal::{thermal_anti_windup_margin, TfgGuardState, ThermalInput, Therm
 pub use thresholds::{
     effective_temp_bounds_with_svooc, file_meta_sig, parse_svooc_stat, parse_warm_stat,
     read_effective_temp_bounds, read_proto_status_votes, read_svooc_stat, read_tfg_stat,
-    read_warm_stat, timer_reset_poll_should_break, SvoocSoftExitTracker,
+    read_warm_stat, timer_reset_poll_should_break, LadderMode, SvoocSoftExitTracker,
     SVOOC_EXIT_LOW_VBUS_FALLBACK_MS,
 };
 #[cfg(test)]
 pub use thresholds::{
     compute_eff_thresholds, compute_eff_thresholds_full, compute_eff_thresholds_with_ladder,
-    effective_temp_bounds, effective_temp_bounds_for_proto, eval_timer_reset_throttle,
-    ibat_to_ibus_ma, need_ladder_hook, parse_kernel_safety_votes, parse_tfg_stat,
-    read_kernel_safety, should_conservative_engage, timer_reset_floor, timer_reset_peak_drop_req,
-    EffThresholds, FullTermOutcome, FullTermSample, FullTermTracker, KernelSafetyShadowTracker,
-    SustainedPeakTracker, PPS_SAFE_CLAMP_NO_LADDER_MV, SUSTAINED_PEAK_WINDOW_MS,
+    desired_ladder_mode, effective_temp_bounds, effective_temp_bounds_for_proto,
+    eval_timer_reset_throttle, ibat_to_ibus_ma, need_ladder_hook, parse_kernel_safety_votes,
+    parse_tfg_stat, read_kernel_safety, should_conservative_engage, timer_reset_floor,
+    timer_reset_peak_drop_req, EffThresholds, FullTermOutcome, FullTermSample, FullTermTracker,
+    KernelSafetyShadowTracker, SustainedPeakTracker, PPS_SAFE_CLAMP_NO_LADDER_MV,
+    SUSTAINED_PEAK_WINDOW_MS, UFCS_PR_FULL_TABLE_MIN_TEMP_01C,
 };
 
 use proto::FastProto as ActiveProto;
@@ -348,7 +349,7 @@ struct HwReconciler {
     last_proto_switches: Option<(u8, u8, u8, u8)>,
     last_force_check_ms: u64,
     full_on: bool,
-    ladder_on: bool,
+    ladder_mode: LadderMode,
     warm_on: bool,
     pdo_on: bool,
     svooc_full_on: bool,
@@ -357,6 +358,7 @@ struct HwReconciler {
     shell_inject: ShellInjectTracker,
     ladder_mv_last: i64,
     ladder_fail_logged: bool,
+    ladder_pr_fallback_logged: bool,
 }
 
 impl HwReconciler {
@@ -400,7 +402,7 @@ impl HwReconciler {
         }
         shell_temp_inject_clear(env);
         self.full_on = false;
-        self.ladder_on = false;
+        self.ladder_mode = LadderMode::Off;
         self.warm_on = false;
         self.pdo_on = false;
         self.svooc_full_on = false;
@@ -416,24 +418,44 @@ impl HwReconciler {
 
         let lh_path = env.cvchg_param_dir.join("ladder_hook");
         if lh_path.exists() {
-            let cur_lh = parse_kernel_bool(&read_trimmed(&lh_path).unwrap_or_default());
-            if h.ladder {
+            let cur_lh = LadderMode::from_kernel_str(&read_trimmed(&lh_path).unwrap_or_default());
+            if h.ladder.is_active() {
                 if h.ladder_mv != self.ladder_mv_last
                     && cv_set(env, "ladder_vbat", &h.ladder_mv.to_string())
                 {
                     self.ladder_mv_last = h.ladder_mv;
-                    if self.ladder_on {
+                    if self.ladder_mode.is_active() {
                         log_line(&format!("LADDER_MV={} hot-applied", h.ladder_mv));
                     }
                 }
-                if !self.ladder_on || !cur_lh {
-                    if cv_set(env, "ladder_vbat", &h.ladder_mv.to_string())
-                        && cv_set(env, "ladder_hook", "1")
+                if self.ladder_mode != h.ladder || cur_lh != h.ladder {
+                    let vbat_ok = cv_set(env, "ladder_vbat", &h.ladder_mv.to_string());
+                    let applied = if vbat_ok && cv_set(env, "ladder_hook", h.ladder.as_param()) {
+                        Some(h.ladder)
+                    } else if vbat_ok
+                        && h.ladder == LadderMode::AllRows
+                        && cv_set(env, "ladder_hook", LadderMode::LastRow.as_param())
                     {
+                        if !self.ladder_pr_fallback_logged {
+                            self.ladder_pr_fallback_logged = true;
+                            log_line("LADDER_HOOK mode=2 unsupported by ko -> fallback mode=1");
+                        }
+                        Some(LadderMode::LastRow)
+                    } else {
+                        None
+                    };
+                    if let Some(mode) = applied {
                         self.ladder_mv_last = h.ladder_mv;
-                        self.ladder_on = true;
+                        self.ladder_mode = mode;
                         self.ladder_fail_logged = false;
-                        log_line(&format!("LADDER_HOOK on last_level={}", h.ladder_mv));
+                        if mode == LadderMode::AllRows {
+                            log_line(&format!(
+                                "LADDER_HOOK on mode=2 all_rows target={}",
+                                h.ladder_mv
+                            ));
+                        } else {
+                            log_line(&format!("LADDER_HOOK on last_level={}", h.ladder_mv));
+                        }
                         if let Some(ps) = read_trimmed(&env.cvchg_param_dir.join("puc_stat")) {
                             for ev in engine.apply_ladder_health(&ps, true) {
                                 if let TickEvent::Log(m) = ev {
@@ -442,7 +464,7 @@ impl HwReconciler {
                             }
                             if engine.active().is_some_and(|a| a.ladder_dead) {
                                 let _ = cv_set(env, "ladder_hook", "0");
-                                self.ladder_on = false;
+                                self.ladder_mode = LadderMode::Off;
                             }
                         }
                     } else if !self.ladder_fail_logged {
@@ -450,13 +472,13 @@ impl HwReconciler {
                         log_line("LADDER_HOOK on FAILED");
                     }
                 }
-            } else if self.ladder_on || cur_lh {
+            } else if self.ladder_mode.is_active() || cur_lh.is_active() {
                 let _ = cv_set(env, "ladder_hook", "0");
-                self.ladder_on = false;
+                self.ladder_mode = LadderMode::Off;
                 log_line("LADDER_HOOK off");
             }
         } else {
-            self.ladder_on = false;
+            self.ladder_mode = LadderMode::Off;
         }
 
         sync_bool_hook(env, "warm_hook", h.warm, &mut self.warm_on, "WARM_HOOK");
@@ -942,7 +964,7 @@ impl Controller {
             warm_stat_raw: read_trimmed(&self.env.cvchg_param_dir.join("warm_stat")),
             pdo_stat: read_trimmed(&self.env.cvchg_param_dir.join("pdo_stat")),
             svooc_stat_raw: read_trimmed(&self.env.cvchg_param_dir.join("svooc_stat")),
-            ladder_hook_on: self.rec.ladder_on,
+            ladder_mode: self.rec.ladder_mode,
             full_hook_on: self.rec.full_on,
             warm_hook_on: self.rec.warm_on,
             pdo_hook_on: self.rec.pdo_on,

@@ -7,26 +7,28 @@ use crate::config::{
 };
 use crate::control::{
     compute_eff_thresholds, compute_eff_thresholds_full, compute_eff_thresholds_with_ladder,
-    compute_failsafe_derate_cap, compute_pps_envelope as compute_pps_env_new,
+    compute_failsafe_derate_cap, compute_pps_envelope as compute_pps_env_new, desired_ladder_mode,
     effective_temp_bounds, effective_temp_bounds_for_proto, eval_timer_reset_throttle,
     file_meta_sig, ibat_to_ibus_ma, need_ladder_hook, parse_kernel_safety_votes,
     parse_warm_stat, post_timer_reset_target, should_conservative_engage,
     thermal_anti_windup_margin, timer_reset_floor, timer_reset_peak_drop_req,
     timer_reset_poll_should_break, CandidateKind, ChargePhase, Controller, CvStage, EffThresholds,
     FastProto, FullTermOutcome, FullTermSample, FullTermTracker, GaugeTracker,
-    KernelSafetyShadowTracker, PidState, PpsEnvContext, PpsEnvInput, RegInput, StageACandidate,
-    StageBVotes, SustainedPeakTracker, ThermalInput, ThermalState, TickObs, TwoStageArbiter,
-    VoteSource, COOL_TEMP_MAX_01C, FAILSAFE_MAX_TRIPS, HARD_RED_LOCK_EPISODES,
+    KernelSafetyShadowTracker, LadderMode, PidState, PpsEnvContext, PpsEnvInput, RegInput,
+    StageACandidate, StageBVotes, SustainedPeakTracker, ThermalInput, ThermalState, TickObs,
+    TwoStageArbiter, VoteSource, COOL_TEMP_MAX_01C, FAILSAFE_MAX_TRIPS, HARD_RED_LOCK_EPISODES,
     HARD_RED_REPEAT_WINDOW_MS, HIGH_R_COARSE_CAP_MA, HIGH_SOC_GENTLE_COARSE_CAP_MA,
     LOW_TEMP_HOLD_01C, LOW_TEMP_RESUME_01C, PPS_HOLD_MAX_MS, PPS_PRE_WARN_HIGH_R_MARGIN_MV,
     PPS_PRE_WARN_MARGIN_MV, PPS_RAMP_SETTLE_MS, PPS_SAFE_CLAMP_NO_LADDER_MV, SHELL_GATE_OFF_01C,
     SHELL_GATE_ON_01C, SHELL_GATE_SVOOC_OFF_01C, SHELL_GATE_SVOOC_ON_01C,
-    SUSTAINED_PEAK_WINDOW_MS, WIDE_R_MIN_DI_MA, WIDE_R_MOHM_THRESH,
+    SUSTAINED_PEAK_WINDOW_MS, UFCS_PR_FULL_TABLE_MIN_TEMP_01C, WIDE_R_MIN_DI_MA,
+    WIDE_R_MOHM_THRESH,
 };
 use crate::device::{
-    check_platform_support, find_elf64_defined_symbols, lookup_profile, parse_kmi_key,
-    parse_ko_modversions, probe_cell_series_from_dt, probe_cell_series_from_ps, run_recon,
-    select_ko_for_kernel, DevicePolicy, KoSelection, PlatformCaps, ProtoDisableMode, SocVendor,
+    check_platform_support, detect_ufcs_pr, find_elf64_defined_symbols, lookup_profile,
+    parse_kmi_key, parse_ko_modversions, probe_cell_series_from_dt, probe_cell_series_from_ps,
+    probe_ufcs_pr_from_dt, run_recon, select_ko_for_kernel, DevicePolicy, KoSelection,
+    PlatformCaps, ProtoDisableMode, SocVendor,
 };
 use crate::netlink::uevent_is_power_supply;
 use crate::power::{cap_for_proto_with_imax, cap_from_power};
@@ -2032,6 +2034,7 @@ fn test_op13_pjz110_snapshot_zero_regression() {
         "POLICY_ENGAGE_MAX_TEMP=495\n",
         "POLICY_TERM_CURR_SCOPE=bus_11v\n",
         "CAPS_UFCS=1\n",
+        "CAPS_UFCS_PR=0\n",
         "CAPS_PPS=1\n",
         "CAPS_VOOC_CURR=0\n",
         "CAPS_AP_VOOCPHY=0\n",
@@ -5915,7 +5918,9 @@ fn test_tfg_guard_adsp_assist_and_unified_495_temp_bounds() {
     let out1 = ctl.engine.step_tick(&mk_obs(1000, 50, 450, 6000, None));
     assert!(ctl.engine.is_adsp_assist());
     assert!(out1.hw.hooks.svooc_warm, "ADSP assist must arm svooc_warm_hook (49.5°C)");
-    assert!(!out1.hw.hooks.svooc_full && !out1.hw.hooks.full && !out1.hw.hooks.ladder);
+    assert!(
+        !out1.hw.hooks.svooc_full && !out1.hw.hooks.full && !out1.hw.hooks.ladder.is_active()
+    );
     assert_eq!(out1.hw.hooks.shell_inject_val, Some(360));
     let csv_row = out1.events.iter().find_map(|e| match e {
         crate::control::TickEvent::Csv(r) => Some(r),
@@ -8079,6 +8084,7 @@ fn test_pjd110_pps_cv_only_vbus_floor_deadlock_relief_end_to_end() {
         has_vooc_curr: true,
         has_ap_voocphy: false,
         ap_voocphy_known_adsp: true,
+        has_ufcs_pr: false,
         has_ufcs_disable: true,
         has_vooc_disable: true,
         has_pps_disable: true,
@@ -8188,5 +8194,202 @@ fn test_pjd110_pps_cv_only_vbus_floor_deadlock_relief_end_to_end() {
         "new_tgt={} must clear >200mA kernel request-vbus-too-low without rising above ibat=1214",
         new_tgt
     );
+}
+
+#[test]
+fn test_ufcs_pr_dt_probe_ladder_mode_and_reconciler() {
+    use crate::control::{StartupObs, TickEvent};
+
+    // 1. LadderMode kernel string parsing & param encoding
+    assert_eq!(LadderMode::from_kernel_str("0"), LadderMode::Off);
+    assert_eq!(LadderMode::from_kernel_str("N"), LadderMode::Off);
+    assert_eq!(LadderMode::from_kernel_str("1"), LadderMode::LastRow);
+    assert_eq!(LadderMode::from_kernel_str("Y"), LadderMode::LastRow);
+    assert_eq!(LadderMode::from_kernel_str("2\n"), LadderMode::AllRows);
+    assert_eq!(LadderMode::from_kernel_str("3"), LadderMode::Off);
+    assert_eq!(LadderMode::AllRows.as_param(), "2");
+    assert_eq!(LadderMode::AllRows.as_u8(), 2);
+
+    // 2. Fail-closed DT probe for oplus,support_pr (only matches *ufcs* parent node)
+    let (base_neg, env_neg) = make_temp_env("ufcs_pr_dt_neg");
+    fs::create_dir_all(env_neg.dt_root.join("soc/oplus,display")).unwrap();
+    fs::write(env_neg.dt_root.join("soc/oplus,display/oplus,support_pr"), b"").unwrap();
+    assert!(!probe_ufcs_pr_from_dt(&env_neg));
+    assert!(!detect_ufcs_pr(&env_neg));
+    assert_eq!(
+        fs::read_to_string(env_neg.ufcs_pr_cache_file()).unwrap().trim(),
+        "0"
+    );
+
+    let (base_pos, env_pos) = make_temp_env("ufcs_pr_dt_pos");
+    fs::create_dir_all(env_pos.dt_root.join("soc/oplus_chg/oplus,ufcs_charge")).unwrap();
+    fs::write(
+        env_pos.dt_root.join("soc/oplus_chg/oplus,ufcs_charge/oplus,support_pr"),
+        b"",
+    )
+    .unwrap();
+    assert!(probe_ufcs_pr_from_dt(&env_pos));
+    assert!(detect_ufcs_pr(&env_pos));
+    assert_eq!(
+        fs::read_to_string(env_pos.ufcs_pr_cache_file()).unwrap().trim(),
+        "1"
+    );
+    let recon_txt = run_recon(&env_pos);
+    assert!(recon_txt.contains("ufcs_support_pr=1\n"), "{}", recon_txt);
+
+    // 3. desired_ladder_mode matrix across PMS110 (PR) vs PJZ110 (non-PR) vs PPS vs SVOOC vs cold temp
+    let pol_pms = DevicePolicy::from_profile(lookup_profile("PMS110").unwrap(), "6.12-android16-6-4k");
+    let pol_op13 = DevicePolicy::from_profile(lookup_profile("PJZ110").unwrap(), "6.6-android15-8-4k");
+    assert_eq!(
+        desired_ladder_mode(CellMv(4560), &pol_pms, 15, true, UFCS_PR_FULL_TABLE_MIN_TEMP_01C),
+        LadderMode::AllRows
+    );
+    // Even with user-lowered setpoint 4540 <= 4550 clamp, PR UFCS must still use AllRows(2)
+    assert_eq!(
+        desired_ladder_mode(CellMv(4540), &pol_pms, 15, true, 250),
+        LadderMode::AllRows
+    );
+    // Cold <20.0°C falls back to LastRow(1) on PR UFCS
+    assert_eq!(
+        desired_ladder_mode(CellMv(4560), &pol_pms, 15, true, UFCS_PR_FULL_TABLE_MIN_TEMP_01C - 1),
+        LadderMode::LastRow
+    );
+    // PPS(8) never uses AllRows(2) even on a PR device
+    assert_eq!(
+        desired_ladder_mode(CellMv(4560), &pol_pms, 8, true, 280),
+        LadderMode::LastRow
+    );
+    // SVOOC(14) always Off
+    assert_eq!(
+        desired_ladder_mode(CellMv(4560), &pol_pms, 14, true, 280),
+        LadderMode::Off
+    );
+    // Legacy non-PR PJZ110 UFCS stays strictly LastRow(1)
+    assert_eq!(
+        desired_ladder_mode(CellMv(4560), &pol_op13, 15, false, 300),
+        LadderMode::LastRow
+    );
+
+    // 4. End-to-end HwReconciler & WebUI status: PR UFCS writes ladder_hook=2, switches to 1 on PPS, 0 on unplug
+    fs::create_dir_all(&env_pos.cvchg_param_dir).unwrap();
+    for p in ["full_hook", "ladder_hook", "warm_hook", "pdo_hook"] {
+        fs::write(env_pos.cvchg_param_dir.join(p), "0\n").unwrap();
+    }
+    fs::write(env_pos.cvchg_param_dir.join("ladder_vbat"), "4570\n").unwrap();
+    fs::write(env_pos.cvchg_param_dir.join("puc_stat"), "10 4 1 0 1 1096 0 0\n").unwrap();
+    fs::write(&env_pos.proc_modules, "cvchg 65536 0 - Live 0x0000000000000000\n").unwrap();
+    for node in [
+        "UFCS_CURR",
+        "PPS_CURR",
+        "VOOC_CURR",
+        "COOL_DOWN",
+        "FV_MAX",
+        "GAUGE_UPDATE",
+        "UFCS_DISABLE",
+        "VOOC_DISABLE",
+        "PPS_DISABLE",
+        "CHG_DISABLE",
+    ] {
+        let d = env_pos.vot_dir.join(node);
+        fs::create_dir_all(&d).unwrap();
+        fs::write(d.join("force_active"), "0\n").unwrap();
+        fs::write(d.join("force_val"), "0\n").unwrap();
+        fs::write(d.join("status"), "effective=MAX_VOTER type=Min v=9100\n").unwrap();
+    }
+    fs::write(
+        &env_pos.head_file,
+        ",batt_temp,shell_temp,vbat_mv,ibat_ma,batt_soc,ui_soc,wired_online,charge_type,wired_vbus_mv,led_on,fv_mv,batt_rm,batt_fcc,batt_soh\n",
+    )
+    .unwrap();
+    fs::write(
+        &env_pos.content_file,
+        ",250,250,4350,-9000,60,60,1,15,9200,0,4560,5400,9000,100\n",
+    )
+    .unwrap();
+
+    let caps = PlatformCaps::probe(&env_pos);
+    assert!(caps.has_ufcs_pr);
+    let mut ctl = Controller::new(env_pos.clone());
+    ctl.disarm_cleanup_for_test();
+    assert!(ctl.engine.caps.has_ufcs_pr);
+    let (init_hw, _) = ctl.engine.init_session(&StartupObs {
+        now_ms: 1000,
+        dry_run: false,
+        cvchg_loaded: true,
+        init_temp: Some(250),
+        ht_hold_exists: false,
+        plc_on: false,
+        plc_status: "2".into(),
+        warm_stat: None,
+        svooc_stat: None,
+    });
+    ctl.apply_tick_output(crate::control::TickOutput {
+        hw: init_hw,
+        events: Vec::new(),
+        sleep_ms: 0,
+        exit_code: None,
+    });
+
+    let mut obs_ufcs = TickObs {
+        now_ms: 2000,
+        usb_online: Some(true),
+        batt: Some(BatteryLog {
+            vbat_mv: 4350,
+            ibat_ma: 9000,
+            ui_soc: 60,
+            batt_soc: 60,
+            batt_temp: 250,
+            shell_temp: 250,
+            wired_online: 1,
+            charge_type: 15,
+            wired_vbus_mv: 9200,
+            ..Default::default()
+        }),
+        adapter_power: 100_000,
+        cpa_power: 100_000,
+        cvchg_loaded: true,
+        ..Default::default()
+    };
+    let out_ufcs = ctl.engine.step_tick(&obs_ufcs);
+    assert_eq!(out_ufcs.hw.hooks.ladder, LadderMode::AllRows);
+    ctl.apply_tick_output(out_ufcs);
+    assert_eq!(
+        fs::read_to_string(env_pos.cvchg_param_dir.join("ladder_hook")).unwrap().trim(),
+        "2"
+    );
+    let (rc_st, st_txt) = dispatch_webui(&env_pos, &["status".into()]);
+    assert_eq!(rc_st, 0);
+    assert!(st_txt.contains("LADDER_HOOK=2\n"), "{}", st_txt);
+    assert!(st_txt.contains("CAPS_UFCS_PR=1\n"), "{}", st_txt);
+
+    // Switch to PPS(8) with setpoint 4560 > 4550 -> reconciler downgrades ladder_hook 2 -> 1
+    ctl.engine.cfg.pps_setpoint = 4560;
+    obs_ufcs.now_ms = 3000;
+    obs_ufcs.batt.as_mut().unwrap().charge_type = 8;
+    obs_ufcs.adapter_power = 55_000;
+    obs_ufcs.cpa_power = 55_000;
+    let out_pps = ctl.engine.step_tick(&obs_ufcs);
+    assert_eq!(out_pps.hw.hooks.ladder, LadderMode::LastRow);
+    ctl.apply_tick_output(out_pps);
+    assert_eq!(
+        fs::read_to_string(env_pos.cvchg_param_dir.join("ladder_hook")).unwrap().trim(),
+        "1"
+    );
+
+    // Unplug -> reconciler resets ladder_hook to 0
+    obs_ufcs.now_ms = 4000;
+    obs_ufcs.usb_online = Some(false);
+    obs_ufcs.batt.as_mut().unwrap().wired_online = 0;
+    let out_off = ctl.engine.step_tick(&obs_ufcs);
+    assert_eq!(out_off.hw.hooks.ladder, LadderMode::Off);
+    assert!(out_off.events.iter().any(|e| matches!(e, TickEvent::Log(m) if m.contains("unplugged"))));
+    ctl.apply_tick_output(out_off);
+    assert_eq!(
+        fs::read_to_string(env_pos.cvchg_param_dir.join("ladder_hook")).unwrap().trim(),
+        "0"
+    );
+
+    let _ = fs::remove_dir_all(base_neg);
+    let _ = fs::remove_dir_all(base_pos);
 }
 

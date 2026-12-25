@@ -969,6 +969,7 @@
       if (p[3] === "1") return compact ? "已停止改写 (需重置)" : "已停止改写（校验失败，需重置）";
       if (p[2] === "0") return compact ? "未注册" : "未注册（锚点解析失败）";
     }
+    if (d.LADDER_HOOK === "2") return compact ? "全表生效中" : "内核全表生效中 (UFCS PR)";
     if (d.LADDER_HOOK === "1") return compact ? "生效中" : "内核生效中";
     if (d.CFG_LADDER_HOOK_ENABLE !== "0") return compact ? "等待接管启用" : "已配置（等待接管启用）";
     return "未启用";
@@ -1134,7 +1135,8 @@
       var anyFull = d.FULL_HOOK === "1" || d.SVOOC_FULL_HOOK === "1";
       var activeHooks = [];
       if (anyWarm) activeHooks.push("WARM " + warmC + "°C");
-      if (d.LADDER_HOOK === "1") activeHooks.push("阶梯改写");
+      if (d.LADDER_HOOK === "2") activeHooks.push("阶梯全表");
+      else if (d.LADDER_HOOK === "1") activeHooks.push("阶梯改写");
       if (num(d.SVOOC_IBUS_MA, 0) >= 300) activeHooks.push("SVOOC " + d.SVOOC_IBUS_MA + "mA");
       if (anyFull) activeHooks.push("满充拦截(" + totalFullBlk + ")");
       if (d.PDO_HOOK === "1") activeHooks.push("PDO 自愈");

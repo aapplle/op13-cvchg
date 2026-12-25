@@ -127,6 +127,51 @@ pub fn compute_eff_thresholds(cfg: &Config, chgtype: i64) -> EffThresholds {
     compute_eff_thresholds_with_ladder(cfg, chgtype, true)
 }
 
+/// Kernel `ladder_hook` operating mode (`0`=off, `1`=last-row only, `2`=full-table for UFCS PR).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LadderMode {
+    #[default]
+    Off,
+    LastRow,
+    AllRows,
+}
+
+impl LadderMode {
+    pub const fn as_u8(self) -> u8 {
+        match self {
+            Self::Off => 0,
+            Self::LastRow => 1,
+            Self::AllRows => 2,
+        }
+    }
+
+    pub const fn as_param(self) -> &'static str {
+        match self {
+            Self::Off => "0",
+            Self::LastRow => "1",
+            Self::AllRows => "2",
+        }
+    }
+
+    pub const fn is_active(self) -> bool {
+        !matches!(self, Self::Off)
+    }
+
+    pub fn from_kernel_str(raw: &str) -> Self {
+        match raw.trim() {
+            "2" => Self::AllRows,
+            "1" | "Y" | "y" => Self::LastRow,
+            _ => Self::Off,
+        }
+    }
+}
+
+/// Minimum cell temperature (0.1°C) for UFCS PR full-table `ladder_hook=2` un-stepping.
+/// Below 20.0°C (15–20°C cold zone), fall back to `LastRow` so OEM cold-cell intermediate
+/// voltage limits remain protective; >= 20.0°C (including 21–25°C fan-cooled sessions) unlocks
+/// full-table `vbat_target_by_ibus` clamping.
+pub const UFCS_PR_FULL_TABLE_MIN_TEMP_01C: i64 = 200;
+
 /// Returns true when the active protocol's effective setpoint exceeds the device's stock
 /// no-ladder safe clamp (eliminates the legacy `>= 4500mV` hardcode that blocked 12 low-FV SKUs).
 /// SVOOC(14) bypasses `puc_strategy` (`ladder_hook`) because un-stepping is handled directly via `svooc_ibus_ma`.
@@ -135,6 +180,40 @@ pub const fn need_ladder_hook(eff_setpoint: CellMv, policy: &DevicePolicy, chgty
         return false;
     }
     eff_setpoint.0 > policy.no_ladder_clamp_for_proto(chgtype).0
+}
+
+/// Protocol- & architecture-aware `ladder_hook` mode selector.
+/// - PPS(8): never uses `AllRows` (always at most `LastRow`).
+/// - UFCS(15) on legacy / ADSP-UFCS devices (`!has_ufcs_pr`): identical to `need_ladder_hook` (`LastRow`).
+/// - UFCS(15) on OPLUS UFCS Power-Ready devices (`has_ufcs_pr`): enables `AllRows (2)` whenever
+///   `eff_setpoint > 4000` and `batt_temp >= 20.0°C` so `ufcs_pr_run` does not clamp `vbat` via
+///   intermediate curve rows (`vbat_target_by_ibus`), falling back to `LastRow` in cold 15–20°C.
+pub const fn desired_ladder_mode(
+    eff_setpoint: CellMv,
+    policy: &DevicePolicy,
+    chgtype: i64,
+    has_ufcs_pr: bool,
+    batt_temp_01c: i64,
+) -> LadderMode {
+    match FastProto::from_chgtype(chgtype) {
+        Some(FastProto::Ufcs) if has_ufcs_pr => {
+            if eff_setpoint.0 > 4000 && batt_temp_01c >= UFCS_PR_FULL_TABLE_MIN_TEMP_01C {
+                LadderMode::AllRows
+            } else if need_ladder_hook(eff_setpoint, policy, chgtype) {
+                LadderMode::LastRow
+            } else {
+                LadderMode::Off
+            }
+        }
+        Some(FastProto::Ufcs | FastProto::Pps) => {
+            if need_ladder_hook(eff_setpoint, policy, chgtype) {
+                LadderMode::LastRow
+            } else {
+                LadderMode::Off
+            }
+        }
+        _ => LadderMode::Off,
+    }
 }
 
 /// Convert cell-side charging current (`ibat_ma`, or its single-frame delta) into the

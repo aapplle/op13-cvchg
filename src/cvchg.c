@@ -87,7 +87,7 @@ static void puc_restore_all(void);
 
 /* 单调递增 ABI 版本号：钩子/参数契约变更时递增，须与 src/rust/sys.rs EXPECTED_KO_ABI 一致，
  * 供守护进程在软重启/热升级后识别并自动 rmmod + insmod 替换驻留的旧版 cvchg.ko。 */
-#define CVCHG_KO_ABI 7
+#define CVCHG_KO_ABI 8
 
 static int ko_abi_get(char *buf, const struct kernel_param *kp)
 {
@@ -351,16 +351,16 @@ MODULE_PARM_DESC(full_stat, "read: vote_seen blocked kprobe_ok");
 
 /* ============================================================================
  * 阶梯表运行期改写参数（见下方 puc_kp）
- *   ladder_hook  1 = 允许改写曲线末档 target_vbat（默认 0，由 bin/cvchg 在 ENGAGE 后开启）
- *   ladder_vbat  末档目标电压 mV（默认 4570 = 原厂 UFCS 末档值；强制校验 4400..4600）
+ *   ladder_hook  0 = 关闭并恢复原表；1 = 改写末档 target_vbat；2 = UFCS PR 全表改写（默认 0）
+ *   ladder_vbat  目标电压 mV（默认 4570 = 原厂 UFCS 末档值；强制校验 4400..4600）
  *   ladder_probe 1 = 打印曲线末档行（诊断用，默认 0）
  * ==========================================================================*/
 static int puc_hook_set(const char *val, const struct kernel_param *kp);
 static int puc_hook_get(char *buf, const struct kernel_param *kp);
 static const struct kernel_param_ops puc_hook_ops = { .set = puc_hook_set, .get = puc_hook_get };
-static int ladder_hook;   /* 0/1 */
+static int ladder_hook;   /* 0=off, 1=last-row, 2=all-rows (UFCS PR) */
 module_param_cb(ladder_hook, &puc_hook_ops, &ladder_hook, 0644);
-MODULE_PARM_DESC(ladder_hook, "1 = allow last-row target_vbat rewrite; 0 = disable and restore (default 0)");
+MODULE_PARM_DESC(ladder_hook, "0 = disable & restore; 1 = last-row target_vbat rewrite; 2 = full-table rewrite for UFCS PR (default 0)");
 
 static int ladder_vbat = 4570;
 
@@ -619,7 +619,7 @@ static atomic_t puc_calls = ATOMIC_INIT(0);
 static atomic_t puc_patch = ATOMIC_INIT(0);
 
 #define PUC_MAXROWS   32
-#define PUC_MAXSAVE   256
+#define PUC_MAXSAVE   512
 
 /* 注意：本内核手工 symvers 仅导出 11 个基础符号（含 memcpy/memset，不含
  * copy_from_kernel_nofault / _raw_spin_lock_irqsave / scnprintf）。
@@ -793,27 +793,28 @@ static void puc_restore_all(void)
 	puc_restore_log(done, skip, first_skip);
 }
 
-/* ladder_hook 参数：写 1 = 允许改写（不清 poison，清 poison 需写 ladder_reset=1）；
- * 写 0 = 在同一 puc_lock 下置 0 并恢复原表，彻底消除与 puc_pre 的 TOCTOU 竞态。*/
+/* ladder_hook 参数：
+ *   写 0 = 在同一 puc_lock 下置 0 并恢复全部已改写行，消除与 puc_pre 的 TOCTOU 竞态；
+ *   写 1 = 仅改写末档（旧架构 UFCS / 全部 PPS）；若此前为模式 2 则先原子还原全表再切模式 1；
+ *   写 2 = UFCS PR 全表模式（改写表内所有 target_vbat >= 4000 的行，解除 vbat_target_by_ibus 锁压）。
+ *   （均不清 poison，清 poison 需显式写 ladder_reset=1）。*/
 static int puc_hook_set(const char *val, const struct kernel_param *kp)
 {
 	int v = 0, ret = kstrtoint(val, 0, &v);
-	int done = 0, skip = 0;
+	int done = 0, skip = 0, prev;
 	unsigned long flags, first_skip = 0;
 
 	if (ret)
 		return ret;
-	if (v) {
-		puc_lock(&flags);
-		WRITE_ONCE(ladder_hook, 1);
-		puc_unlock(flags);
-	} else {
-		puc_lock(&flags);
-		WRITE_ONCE(ladder_hook, 0);
+	if (v < 0 || v > 2)
+		return -EINVAL;
+	puc_lock(&flags);
+	prev = READ_ONCE(ladder_hook);
+	WRITE_ONCE(ladder_hook, v);
+	if (v == 0 || (prev == 2 && v == 1))
 		puc_restore_all_locked(&done, &skip, &first_skip);
-		puc_unlock(flags);
-		puc_restore_log(done, skip, first_skip);
-	}
+	puc_unlock(flags);
+	puc_restore_log(done, skip, first_skip);
 	return 0;
 }
 
@@ -832,9 +833,12 @@ static int puc_pre(struct kprobe *kp, struct pt_regs *regs)
 	unsigned long puc = (unsigned long)regs->regs[0];
 	unsigned long desc, rows;
 	u32 num, prev_ibus = 0, row[5];
-	int want, i;
+	int mode, want, i;
+	bool need_patch = false;
+	bool has_saved;
 
-	if (!READ_ONCE(ladder_hook) || !kaddr_valid(puc) || (puc & 7))
+	mode = READ_ONCE(ladder_hook);
+	if (mode <= 0 || !kaddr_valid(puc) || (puc & 7))
 		return 0;
 
 	atomic_inc(&puc_calls);
@@ -852,6 +856,9 @@ static int puc_pre(struct kprobe *kp, struct pt_regs *regs)
 	if (num < 1 || num > PUC_MAXROWS)
 		return puc_skip(3, "num out of range", num, PUC_MAXROWS);
 
+	want = READ_ONCE(ladder_vbat);
+	has_saved = READ_ONCE(puc_saved_n) > 0;
+
 	/* 全表逐行校验：
 	 * 行布局（共 0x14 = 20B，5×u32，struct puc_strategy_data 源码确认）：
 	 *   row[0] (+0x00): target_vbus (mV, 合法 0..22000，兼容 11V/15V/20V)
@@ -868,47 +875,57 @@ static int puc_pre(struct kprobe *kp, struct pt_regs *regs)
 		if (i && row[2] > prev_ibus)
 			return puc_skip(5, "row order", num, row[2]);
 		prev_ibus = row[2];
+		if ((mode == 2 || i == (int)num - 1) &&
+		    row[1] >= 4000 && want >= 4400 && want <= 4600 &&
+		    (want > (int)row[1] || (want < (int)row[1] && has_saved)))
+			need_patch = true;
 	}
 	if (!(row[3] & 1u))
 		return puc_skip(6, "last flag bit0 not set", num, row[3]);
 
-	want = READ_ONCE(ladder_vbat);
-
 	if (READ_ONCE(ladder_probe) && (atomic_read(&puc_calls) % 50) == 0)
-		pr_info("cvchg: puc num=%u last=[%u %u %u %u]\n",
-			num, row[0], row[1], row[2], row[3]);
+		pr_info("cvchg: puc num=%u mode=%d last=[%u %u %u %u]\n",
+			num, mode, row[0], row[1], row[2], row[3]);
 
-	/* 末档 target_vbat 改写（解除 curve exit，支持已保存槽位 [orig, 4600] 双向热更新）：
-	 * 二次检查 ladder_hook + 保存原值 + 写入同一把锁 */
-	if (row[1] >= 4000 && want >= 4400 && want <= 4600 &&
-	    (want > (int)row[1] || (want < (int)row[1] && READ_ONCE(puc_saved_n) > 0))) {
-		unsigned long a = rows + (unsigned long)(num - 1) * PUC_ROW_SZ + PUC_ROW_VBAT;
+	/* target_vbat 改写（模式 1 仅改末档；模式 2 改全表 >=4000mV 行以解除 UFCS PR vbat_target_by_ibus 锁压；
+	 * 支持已保存槽位 [orig, 4600] 双向热更新；二次检查 ladder_hook + 保存原值 + 写入同一把锁）*/
+	if (need_patch) {
 		unsigned long flags;
-		u32 cur_vbat = row[1];
-		bool did_patch = false;
+		u32 first_orig = 0;
+		int cur_mode = 0, patched_now = 0;
 		bool table_full = false;
 
 		puc_lock(&flags);
-		if (READ_ONCE(ladder_hook) &&
+		cur_mode = READ_ONCE(ladder_hook);
+		if (cur_mode > 0 &&
 		    (!atomic_read(&puc_poisoned) || READ_ONCE(ladder_force))) {
-			struct puc_save *ent;
+			int start = (cur_mode == 2) ? 0 : (int)num - 1;
 
-			cur_vbat = puc_rd_u32((const void *)a);
-			ent = puc_find_saved_locked(a);
-			if (ent) {
-				if ((cur_vbat == ent->patched || cur_vbat == ent->orig) &&
-				    want >= (int)ent->orig && want <= 4600 &&
-				    want != (int)cur_vbat) {
-					ent->patched = (u32)want;
-					WRITE_ONCE(*(u32 *)a, (u32)want);
-					did_patch = true;
-				}
-			} else if (cur_vbat >= 4000 && want > (int)cur_vbat && want <= 4600) {
-				if (puc_save_orig_locked(a, cur_vbat, (u32)want)) {
-					WRITE_ONCE(*(u32 *)a, (u32)want);
-					did_patch = true;
-				} else {
-					table_full = true;
+			for (i = start; i < (int)num; i++) {
+				unsigned long a = rows + (unsigned long)i * PUC_ROW_SZ + PUC_ROW_VBAT;
+				u32 cur_vbat = puc_rd_u32((const void *)a);
+				struct puc_save *ent = puc_find_saved_locked(a);
+
+				if (ent) {
+					if ((cur_vbat == ent->patched || cur_vbat == ent->orig) &&
+					    want >= (int)ent->orig && want <= 4600 &&
+					    want != (int)cur_vbat) {
+						ent->patched = (u32)want;
+						WRITE_ONCE(*(u32 *)a, (u32)want);
+						if (!patched_now)
+							first_orig = cur_vbat;
+						patched_now++;
+					}
+				} else if (cur_vbat >= 4000 && want > (int)cur_vbat && want <= 4600) {
+					if (puc_save_orig_locked(a, cur_vbat, (u32)want)) {
+						WRITE_ONCE(*(u32 *)a, (u32)want);
+						if (!patched_now)
+							first_orig = cur_vbat;
+						patched_now++;
+					} else {
+						table_full = true;
+						break;
+					}
 				}
 			}
 		}
@@ -916,10 +933,11 @@ static int puc_pre(struct kprobe *kp, struct pt_regs *regs)
 
 		if (table_full)
 			puc_poison("save table full");
-		if (did_patch) {
-			atomic_inc(&puc_patch);
-			pr_info("cvchg: puc last row vbat %u -> %d (num=%u)\n",
-				cur_vbat, want, num);
+		if (patched_now > 0) {
+			atomic_add(patched_now, &puc_patch);
+			pr_info("cvchg: puc %s vbat %u -> %d (rows=%d/%u mode=%d)\n",
+				cur_mode == 2 ? "all-row" : "last-row",
+				first_orig, want, patched_now, num, cur_mode);
 		}
 	}
 

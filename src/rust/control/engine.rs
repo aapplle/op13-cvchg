@@ -15,11 +15,11 @@ use crate::control::pid::{
 use crate::control::proto::{compute_pps_envelope, FastProto, PpsEnvContext, PpsEnvInput, TimerResetStrategy};
 use crate::control::thermal::{TfgGuardState, ThermalInput, ThermalState};
 use crate::control::thresholds::{
-    compute_eff_thresholds_full, effective_temp_bounds_with_svooc, eval_timer_reset_throttle,
-    need_ladder_hook, should_conservative_engage, timer_reset_floor, EffThresholds,
+    compute_eff_thresholds_full, desired_ladder_mode, effective_temp_bounds_with_svooc,
+    eval_timer_reset_throttle, should_conservative_engage, timer_reset_floor, EffThresholds,
     FullTermOutcome, FullTermSample, FullTermTracker, KernelSafetyParseResult,
-    KernelSafetyShadowTracker, SustainedPeakTracker, SvoocStat, TempBounds, TfgStat, TrVerify,
-    TrVerifyOutcome, WarmStat,
+    KernelSafetyShadowTracker, LadderMode, SustainedPeakTracker, SvoocStat, TempBounds, TfgStat,
+    TrVerify, TrVerifyOutcome, WarmStat,
 };
 use crate::device::{DevicePolicy, PlatformCaps};
 use crate::power::{cap_for_proto_req, ProtoCapReq};
@@ -121,7 +121,7 @@ pub struct HealthSample {
     pub warm_stat_raw: Option<String>,
     pub pdo_stat: Option<String>,
     pub svooc_stat_raw: Option<String>,
-    pub ladder_hook_on: bool,
+    pub ladder_mode: LadderMode,
     pub full_hook_on: bool,
     pub warm_hook_on: bool,
     pub pdo_hook_on: bool,
@@ -199,7 +199,7 @@ pub enum ControlOut {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DesiredHooks {
     pub full: bool,
-    pub ladder: bool,
+    pub ladder: LadderMode,
     pub ladder_mv: i64,
     pub warm: bool,
     pub pdo: bool,
@@ -214,7 +214,7 @@ impl DesiredHooks {
     #[cfg(test)]
     pub const fn any_kernel_hook(self) -> bool {
         self.full
-            || self.ladder
+            || self.ladder.is_active()
             || self.warm
             || self.pdo
             || self.svooc_full
@@ -937,11 +937,21 @@ impl ControlEngine {
 
         let gates = self.hook_gates(tb, cvchg_loaded, svooc_stat, svooc_hard_stopped);
         let ladder_dead = self.active().is_some_and(|a| a.ladder_dead);
-        let want_ladder = allow_ufcs_pps
+        let ladder_mode = if allow_ufcs_pps
             && cvchg_loaded
             && self.cfg.ladder_hook_enable == 1
             && !ladder_dead
-            && need_ladder_hook(self.eff.setpoint_mv(), &self.policy, self.batt.charge_type);
+        {
+            desired_ladder_mode(
+                self.eff.setpoint_mv(),
+                &self.policy,
+                self.batt.charge_type,
+                self.caps.has_ufcs_pr,
+                self.batt.batt_temp,
+            )
+        } else {
+            LadderMode::Off
+        };
 
         let shell_inject_val = (gates.shell_eligible && self.session.shell_gate_active)
             .then_some(self.cfg.shell_temp_inject_val);
@@ -984,7 +994,7 @@ impl ControlEngine {
             gauge_rate: self.cfg.gauge_rate,
             hooks: DesiredHooks {
                 full: allow_ufcs_pps && self.cfg.full_hook_enable == 1,
-                ladder: want_ladder,
+                ladder: ladder_mode,
                 ladder_mv: self.eff.ladder_mv,
                 warm: gates.warm,
                 pdo: allow_ufcs_pps && self.batt.charge_type == 15,
@@ -1687,7 +1697,7 @@ impl ControlEngine {
                     ev,
                     format!(
                         "HEALTH tick hook_on={} full_on={} warm_on={} pdo_on={} sv_full={} sv_warm={} sv_init={} sh_inj={} plc={} type={} temp={} soc={} puc_stat=[{}] warm_stat=[{}] pdo_stat=[{}] svooc_stat=[{}]",
-                        u8::from(hs.ladder_hook_on), u8::from(hs.full_hook_on), u8::from(hs.warm_hook_on),
+                        hs.ladder_mode.as_u8(), u8::from(hs.full_hook_on), u8::from(hs.warm_hook_on),
                         u8::from(hs.pdo_hook_on), u8::from(hs.svooc_full_on), u8::from(hs.svooc_warm_on),
                         hs.svooc_init_cap_ma, u8::from(hs.shell_inject_on),
                         u8::from(matches!(self.phase, ChargePhase::Hold(HoldState::PlcBypass { .. }))),
@@ -1699,7 +1709,7 @@ impl ControlEngine {
                     ),
                 );
                 if let Some(ref ps) = hs.puc_stat {
-                    ev.extend(self.apply_ladder_health(ps, hs.ladder_hook_on));
+                    ev.extend(self.apply_ladder_health(ps, hs.ladder_mode.is_active()));
                 }
             }
         }

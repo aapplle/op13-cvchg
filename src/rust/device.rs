@@ -96,6 +96,8 @@ pub struct PlatformCaps {
     pub has_ap_voocphy: bool,
     /// True when DT explicitly reports `oplus,voocphy_support == 1` (Qualcomm ADSP); blocks runtime fallback.
     pub ap_voocphy_known_adsp: bool,
+    /// True when DT `oplus,ufcs_charge` declares `oplus,support_pr` (OPLUS UFCS Power-Ready engine).
+    pub has_ufcs_pr: bool,
     pub has_ufcs_disable: bool,
     pub has_vooc_disable: bool,
     pub has_pps_disable: bool,
@@ -117,6 +119,7 @@ impl PlatformCaps {
             has_vooc_curr: vot_exists("VOOC_CURR"),
             has_ap_voocphy: false,
             ap_voocphy_known_adsp: false,
+            has_ufcs_pr: false,
             has_ufcs_disable: vot_exists("UFCS_DISABLE"),
             has_vooc_disable: vot_exists("VOOC_DISABLE"),
             has_pps_disable: vot_exists("PPS_DISABLE"),
@@ -135,6 +138,7 @@ impl PlatformCaps {
         let (is_ap, is_adsp) = detect_voocphy_mode(env);
         caps.has_ap_voocphy = is_ap;
         caps.ap_voocphy_known_adsp = is_adsp;
+        caps.has_ufcs_pr = detect_ufcs_pr(env);
         caps
     }
 
@@ -725,6 +729,48 @@ pub fn detect_ap_voocphy(env: &SysEnv) -> bool {
     detect_voocphy_mode(env).0
 }
 
+/// Probe DT `oplus,ufcs_charge/oplus,support_pr` boolean property (OPLUS UFCS Power-Ready engine).
+/// Fail-closed: only matches an `oplus,support_pr` file directly inside a `*ufcs*` DT node.
+pub fn probe_ufcs_pr_from_dt(env: &SysEnv) -> bool {
+    for rel in [
+        "soc/oplus,ufcs_charge/oplus,support_pr",
+        "oplus,ufcs_charge/oplus,support_pr",
+        "soc/oplus_chg/oplus,ufcs_charge/oplus,support_pr",
+    ] {
+        if env.dt_root.join(rel).is_file() {
+            return true;
+        }
+    }
+    if env.dt_root.is_dir() {
+        let is_ufcs_pr = |p: &Path| -> Option<bool> {
+            let parent = p.parent()?.file_name()?.to_str()?;
+            (parent.contains("ufcs") && p.is_file()).then_some(true)
+        };
+        return find_dt_prop_matching(&env.dt_root, "oplus,support_pr", 5, &is_ufcs_pr)
+            .unwrap_or(false);
+    }
+    false
+}
+
+/// Cached DT probe for `oplus,support_pr` (avoids recursive DT scans on hot WebUI polls).
+pub fn detect_ufcs_pr(env: &SysEnv) -> bool {
+    let cache = env.ufcs_pr_cache_file();
+    if let Some(raw) = read_trimmed(&cache) {
+        if raw == "1" {
+            return true;
+        }
+        if raw == "0" {
+            return false;
+        }
+    }
+    if !env.dt_root.is_dir() {
+        return false;
+    }
+    let present = probe_ufcs_pr_from_dt(env);
+    let _ = write_atomic(&cache, if present { "1\n" } else { "0\n" }, 0o644, false);
+    present
+}
+
 /// Probe authoritative 1S/2S cell series count from Device Tree `oplus,batt_num` (big-endian u32),
 /// cached in `logs/.batt_num` so hot WebUI polls do 0 directory walks.
 pub fn probe_cell_series_from_dt(env: &SysEnv) -> Option<(u8, PathBuf)> {
@@ -1312,6 +1358,10 @@ pub fn run_recon(env: &SysEnv) -> String {
         "voocphy_support={}\n",
         probe_voocphy_support_from_dt(env)
             .map_or_else(|| "NA".to_string(), |v| v.to_string())
+    ));
+    out.push_str(&format!(
+        "ufcs_support_pr={}\n",
+        u8::from(probe_ufcs_pr_from_dt(env))
     ));
     out.push_str(&format!("svooc_cap_max_ma={}\n\n", dev.svooc_cap_max().0));
 

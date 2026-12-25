@@ -141,12 +141,32 @@ pub(crate) fn policy_and_config_for_model(model: &str) -> (DevicePolicy, Config,
         model,
         "PJZ110" | "PJD110" | "PHY110" | "PLK110" | "RMX3888" | "RMX5010"
     );
+    let is_ufcs_pr = matches!(
+        model,
+        "PLG110"
+            | "PLG120"
+            | "PLJ110"
+            | "PLZ110"
+            | "PMA110"
+            | "PMA120"
+            | "PMB110"
+            | "PME110"
+            | "PMG110"
+            | "PMH110"
+            | "PMS110"
+            | "PMW110"
+            | "PMX110"
+            | "PNA110"
+            | "PYB110"
+            | "PYF110"
+    );
     let caps = PlatformCaps {
         has_ufcs_curr: true,
         has_pps_curr: true,
         has_vooc_curr: true,
         has_ap_voocphy: !is_adsp,
         ap_voocphy_known_adsp: is_adsp,
+        has_ufcs_pr: is_ufcs_pr,
         has_ufcs_disable: true,
         has_vooc_disable: true,
         has_pps_disable: true,
@@ -442,6 +462,7 @@ struct SimReport {
     high_r_latched: bool,
     soft_cap_locked: bool,
     saw_ladder_hook_on: bool,
+    saw_ladder_all_rows: bool,
     saw_kernel_safety_win: bool,
     saw_svooc_safety_release: bool,
     saw_cap_invalid_release: bool,
@@ -1065,8 +1086,11 @@ fn run_closed_loop_sim(sc: &SimScenario) -> SimReport {
         // Apply declarative DesiredHw directly to the physical plant
         plant.chg_disabled = out.hw.chg_disable;
         ht_hold_file = out.hw.ht_hold;
-        if out.hw.hooks.ladder {
+        if out.hw.hooks.ladder.is_active() {
             rep.saw_ladder_hook_on = true;
+        }
+        if out.hw.hooks.ladder == crate::control::LadderMode::AllRows {
+            rep.saw_ladder_all_rows = true;
         }
         if engine.is_failsafe_latched() {
             assert!(out.hw.chg_disable, "failsafe_latched must assert CHG_DISABLE");
@@ -1092,7 +1116,7 @@ fn run_closed_loop_sim(sc: &SimScenario) -> SimReport {
             ControlOut::AdspAssist { vooc_curr_ma } => {
                 assert!(
                     !out.hw.hooks.full
-                        && !out.hw.hooks.ladder
+                        && !out.hw.hooks.ladder.is_active()
                         && !out.hw.hooks.pdo
                         && !out.hw.hooks.svooc_full,
                     "AdspAssist must never arm UFCS/PPS or SVOOC full hooks: {:?}",
@@ -1116,7 +1140,10 @@ fn run_closed_loop_sim(sc: &SimScenario) -> SimReport {
                         bus_ma
                     );
                     assert!(
-                        !out.hw.hooks.full && !out.hw.hooks.ladder && !out.hw.hooks.pdo && !out.hw.hooks.warm,
+                        !out.hw.hooks.full
+                            && !out.hw.hooks.ladder.is_active()
+                            && !out.hw.hooks.pdo
+                            && !out.hw.hooks.warm,
                         "SVOOC active must keep UFCS/PPS hooks off: {:?}",
                         out.hw.hooks
                     );
@@ -2439,4 +2466,67 @@ fn sim_30_pjz110_ufcs_powerbank_base_max_clamp() {
     assert_eq!(rep.failsafe_events, 0);
     assert_eq!(rep.bus_drop_events, 0);
     assert!(rep.end_soc > rep.start_soc);
+}
+
+#[test]
+fn sim_31_pms110_ufcs_pr_full_table_ladder_and_boundaries() {
+    // 1. PMS110 (UFCS PR) at >=20°C (fan-cooled 22-26°C) must arm LadderMode::AllRows (mode=2)
+    //    even when user lowers SETPOINT to 4540mV (<= pps/ufcs no-ladder clamp 4550mV).
+    let (pol, mut cfg_low_sp, _) = policy_and_config_for_model("PMS110");
+    cfg_low_sp.setpoint = 4540;
+    cfg_low_sp.vbat_cv_only = 4540;
+    cfg_low_sp.volt_max = 4545;
+    cfg_low_sp.hard_red = 4550;
+    cfg_low_sp.failsafe = 4555;
+    let mut sc_pr = SimScenario::base_op13(15, 100_000);
+    sc_pr.model = "PMS110";
+    sc_pr.cell_capacity_mah = 9000.0;
+    sc_pr.base_r_mohm = 16.0;
+    sc_pr.start_soc = 40.0;
+    sc_pr.start_temp_01c = 220.0;
+    sc_pr.ambient_temp_01c = 210.0;
+    sc_pr.duration_s = 240.0;
+    sc_pr.cfg_override = Some(cfg_low_sp);
+    let rep_pr = run_closed_loop_sim(&sc_pr);
+    assert_eq!(rep_pr.engage_count, 1);
+    assert!(rep_pr.saw_ladder_hook_on && rep_pr.saw_ladder_all_rows, "PMS110 UFCS PR >=20C must arm AllRows(2)");
+    assert_eq!(rep_pr.failsafe_events, 0);
+    assert!(rep_pr.max_vbat_mv <= 4550);
+
+    // 2. PMS110 UFCS PR in cold 16-19°C (<20.0°C) must fall back to LastRow(1) (never AllRows).
+    let mut sc_cold = SimScenario::base_op13(15, 100_000);
+    sc_cold.model = "PMS110";
+    sc_cold.cell_capacity_mah = 9000.0;
+    sc_cold.base_r_mohm = 16.0;
+    sc_cold.start_soc = 50.0;
+    sc_cold.start_temp_01c = 175.0;
+    sc_cold.ambient_temp_01c = 170.0;
+    sc_cold.thermal_cfg.tau_amb_s = 40.0;
+    sc_cold.duration_s = 120.0;
+    let rep_cold = run_closed_loop_sim(&sc_cold);
+    assert!(rep_cold.saw_ladder_hook_on, "PMS110 cold 4560mV must still arm LastRow(1)");
+    assert!(!rep_cold.saw_ladder_all_rows, "PMS110 <20C cold cell must NOT arm AllRows(2)");
+
+    // 3. PMS110 PPS(8) must NEVER arm AllRows(2).
+    let mut sc_pps = SimScenario::base_op13(8, 55_000);
+    sc_pps.model = "PMS110";
+    sc_pps.cell_capacity_mah = 9000.0;
+    sc_pps.base_r_mohm = 16.0;
+    sc_pps.start_soc = 50.0;
+    sc_pps.start_temp_01c = 280.0;
+    sc_pps.duration_s = 180.0;
+    let mut cfg_pps = Config::default_for(&pol);
+    cfg_pps.pps_setpoint = 4560;
+    sc_pps.cfg_override = Some(cfg_pps);
+    let rep_pps = run_closed_loop_sim(&sc_pps);
+    assert!(rep_pps.saw_ladder_hook_on, "PMS110 PPS 4560mV > 4550mV must arm LastRow(1)");
+    assert!(!rep_pps.saw_ladder_all_rows, "PPS must never arm AllRows(2)");
+
+    // 4. Legacy non-PR PJZ110 UFCS must stay strictly LastRow(1).
+    let mut sc_op13 = SimScenario::base_op13(15, 100_000);
+    sc_op13.start_soc = 50.0;
+    sc_op13.duration_s = 180.0;
+    let rep_op13 = run_closed_loop_sim(&sc_op13);
+    assert!(rep_op13.saw_ladder_hook_on);
+    assert!(!rep_op13.saw_ladder_all_rows, "non-PR PJZ110 must never arm AllRows(2)");
 }
