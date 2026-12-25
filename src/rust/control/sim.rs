@@ -361,6 +361,8 @@ struct SimScenario {
     model: &'static str,
     proto: i64,
     power_mw: i64,
+    /// Optional separate CPA power ceiling (e.g. 33_000 mW on 33W-DTBO SKUs while `power_mw` = 55_000 mW).
+    cpa_power_mw: Option<i64>,
     ufcs_base_max: i64,
     start_soc: f64,
     start_temp_01c: f64,
@@ -381,6 +383,11 @@ struct SimScenario {
     cvchg_loaded: bool,
     warm_stat: Option<WarmStat>,
     svooc_stat: Option<SvoocStat>,
+    /// Simulated stock `pps_ibat_over_third` (mA) for runtime 55W PPS unlock hook (`None` = disabled/not simulated).
+    pps_unlock_orig_ma: Option<i64>,
+    /// Force simulated `pps_unlock_stat` canary trip or scan miss to verify fail-closed 33W fallback.
+    pps_unlock_force_canary: bool,
+    pps_unlock_scan_fail: bool,
     /// When true, simulates battery protection-board `T_FG` I²R self-heating & read-only `tfg_stat`.
     tfg_model: bool,
     /// Optional simulated night thermal window `[start_s, end_s)` in simulation seconds.
@@ -398,6 +405,7 @@ impl SimScenario {
             model: "PJZ110",
             proto,
             power_mw,
+            cpa_power_mw: None,
             ufcs_base_max: 0,
             start_soc: 45.0,
             start_temp_01c: 320.0,
@@ -413,6 +421,9 @@ impl SimScenario {
             cvchg_loaded: true,
             warm_stat: None,
             svooc_stat: None,
+            pps_unlock_orig_ma: None,
+            pps_unlock_force_canary: false,
+            pps_unlock_scan_fail: false,
             tfg_model: false,
             night_window_s: None,
             cfg_override: None,
@@ -470,6 +481,7 @@ struct SimReport {
     soft_cap_locked: bool,
     saw_ladder_hook_on: bool,
     saw_ladder_all_rows: bool,
+    saw_pps_unlock_on: bool,
     saw_kernel_safety_win: bool,
     saw_svooc_safety_release: bool,
     saw_cap_invalid_release: bool,
@@ -1027,6 +1039,9 @@ fn run_closed_loop_sim(sc: &SimScenario) -> SimReport {
     };
 
     let mut ht_hold_file = false;
+    let mut pps_unlock_hook_armed = false;
+    let mut pps_unlock_hook_target = 0i64;
+    let mut pps_unlock_captured = false;
     let mut engage_start_s: Option<f64> = None;
     let mut zero_sleep_streak = 0u32;
     let end_ms = now_ms + (sc.duration_s * 1000.0) as u64;
@@ -1034,8 +1049,13 @@ fn run_closed_loop_sim(sc: &SimScenario) -> SimReport {
 
     while now_ms <= end_ms {
         let sim_s = (now_ms - 10_000) as f64 / 1000.0;
-        let (batt, adp_mw, cpa_mw, plc_on, plc_st, ks, usb_on) =
+        let (batt, adp_mw, raw_cpa_mw, plc_on, plc_st, ks, usb_on) =
             plant.step_physics(prev_dt_ms, now_ms, sim_s, sc);
+        let cpa_mw = if raw_cpa_mw > 0 {
+            sc.cpa_power_mw.map_or(raw_cpa_mw, |c| raw_cpa_mw.min(c))
+        } else {
+            0
+        };
 
         rep.max_vbat_mv = rep.max_vbat_mv.max(batt.vbat_mv);
         rep.min_vbat_mv = rep.min_vbat_mv.min(batt.vbat_mv);
@@ -1062,6 +1082,29 @@ fn run_closed_loop_sim(sc: &SimScenario) -> SimReport {
         let night_active = sc
             .night_window_s
             .is_some_and(|(s, e)| sim_s >= s && sim_s < e);
+        let pps_unlock_stat = sc.pps_unlock_orig_ma.map(|orig_ma| {
+            let scan_ok = !sc.pps_unlock_scan_fail;
+            if scan_ok && batt.charge_type == 8 {
+                pps_unlock_captured = true;
+            }
+            let canary = sc.pps_unlock_force_canary;
+            let active = scan_ok
+                && pps_unlock_captured
+                && !canary
+                && pps_unlock_hook_armed
+                && pps_unlock_hook_target > orig_ma;
+            let cur_ma = if active { pps_unlock_hook_target } else { orig_ma };
+            crate::control::PpsUnlockStat {
+                scan_ok,
+                captured: pps_unlock_captured,
+                active,
+                orig_ma,
+                cur_ma,
+                target_ma: pps_unlock_hook_target,
+                canary,
+                patched: i64::from(active),
+            }
+        });
         let obs = TickObs {
             now_ms,
             usb_online: Some(usb_on),
@@ -1073,6 +1116,7 @@ fn run_closed_loop_sim(sc: &SimScenario) -> SimReport {
             warm_stat: sc.warm_stat,
             svooc_stat: sc.svooc_stat,
             tfg_stat,
+            pps_unlock_stat,
             cvchg_loaded: sc.cvchg_loaded,
             plc_on,
             plc_status: plc_st,
@@ -1097,6 +1141,11 @@ fn run_closed_loop_sim(sc: &SimScenario) -> SimReport {
         // Apply declarative DesiredHw directly to the physical plant
         plant.chg_disabled = out.hw.chg_disable;
         ht_hold_file = out.hw.ht_hold;
+        pps_unlock_hook_armed = out.hw.hooks.pps_unlock_55w;
+        pps_unlock_hook_target = out.hw.hooks.pps_ibat_target_ma;
+        if out.hw.hooks.pps_unlock_55w {
+            rep.saw_pps_unlock_on = true;
+        }
         if out.hw.hooks.ladder.is_active() {
             rep.saw_ladder_hook_on = true;
         }
@@ -2626,6 +2675,153 @@ fn sim_33_night_thermal_schedule_day_night_day_closed_loop() {
         rep.post_night_peak_target_ma >= rep.night_min_target_ma + 800,
         "exiting night window back to 45.0C must recover current upward: night_min={} post_peak={}",
         rep.night_min_target_ma,
+        rep.post_night_peak_target_ma
+    );
+}
+
+#[test]
+fn sim_32_pps_55w_runtime_unlock_2s_1s_3a_guard_and_failclosed() {
+    // 1. PKR110 (2S 33W-DTBO, 13.7A CP, 100W pack): 55W adapter + 5A cable (adp=55000, cpa=33000)
+    //    with PPS_55W_UNLOCK=1 & PPS_CAP_MAX=5000 must align OCP to 6400mA and smoothly ramp to 5000mA.
+    let (pol_pkr, mut cfg_pkr, _) = policy_and_config_for_model("PKR110");
+    assert!(pol_pkr.pps_55w_unlockable);
+    assert_eq!(pol_pkr.pps_ibat_over_target_ma(), 6400);
+    cfg_pkr.pps_55w_unlock = 1;
+    cfg_pkr.pps_cap_max = 5000;
+    let mut sc_5a = SimScenario::base_op13(8, 55_000);
+    sc_5a.model = "PKR110";
+    sc_5a.cpa_power_mw = Some(33_000);
+    sc_5a.pps_unlock_orig_ma = Some(4400);
+    sc_5a.start_soc = 35.0;
+    sc_5a.start_temp_01c = 300.0;
+    sc_5a.duration_s = 120.0;
+    sc_5a.cfg_override = Some(cfg_pkr.clone());
+    let rep_5a = run_closed_loop_sim(&sc_5a);
+    assert!(rep_5a.saw_pps_unlock_on, "PKR110 PPS_55W_UNLOCK=1 must arm pps_unlock_55w");
+    assert!(
+        rep_5a.peak_bus_ma >= 4800,
+        "PKR110 5A cable must unlock past 3000mA to ~5000mA, got peak={}",
+        rep_5a.peak_bus_ma
+    );
+    assert_eq!(rep_5a.failsafe_events, 0);
+
+    // 1b. Same PKR110 warm-start at 38.0°C with warming load: tick-1->tick-2 cap lift (3000->5000mA)
+    //     must lift un-derated `thermal.ith_cur` so rising temperature does not pin charging at 3A.
+    let mut sc_warm = sc_5a.clone();
+    sc_warm.start_temp_01c = 380.0;
+    sc_warm.ambient_temp_01c = 320.0;
+    sc_warm.duration_s = 40.0;
+    let rep_warm = run_closed_loop_sim(&sc_warm);
+    assert!(
+        rep_warm.peak_bus_ma >= 4500,
+        "warm-start 38C 55W unlock must lift thermal ith_cur past 3000mA promptly, got peak={}",
+        rep_warm.peak_bus_ma
+    );
+
+    // 2. Same PKR110 config with 3A cable / 33W adapter (adp=33000, cpa=33000):
+    //    must stay strictly capped <= 3000mA (anti-overdrive).
+    let mut sc_3a = sc_5a.clone();
+    sc_3a.power_mw = 33_000;
+    let rep_3a = run_closed_loop_sim(&sc_3a);
+    assert!(
+        rep_3a.peak_bus_ma <= 3050,
+        "3A cable/adapter must never exceed 3000mA cap, got peak={}",
+        rep_3a.peak_bus_ma
+    );
+
+    // 3. Fail-closed on kernel canary trip (or scan_ok=0): must clamp back to 3000mA stock cap!
+    let mut sc_canary = sc_5a.clone();
+    sc_canary.pps_unlock_force_canary = true;
+    let rep_canary = run_closed_loop_sim(&sc_canary);
+    assert!(
+        rep_canary.peak_bus_ma <= 3050,
+        "canary trip must fail-closed to 3000mA, got peak={}",
+        rep_canary.peak_bus_ma
+    );
+
+    // 4. 1S 33W-DTBO SKU (PLF110, dual 4A CP, 80W pack): aligns OCP to 11400mA and unlocks 5000mA bus.
+    let (pol_plf, mut cfg_plf, _) = policy_and_config_for_model("PLF110");
+    assert!(pol_plf.pps_55w_unlockable);
+    assert_eq!(pol_plf.pps_ibat_over_target_ma(), 11400);
+    cfg_plf.pps_55w_unlock = 1;
+    cfg_plf.pps_cap_max = 5000;
+    let mut sc_1s = SimScenario::base_op13(8, 55_000);
+    sc_1s.model = "PLF110";
+    sc_1s.cell_capacity_mah = 6700.0;
+    sc_1s.base_r_mohm = 20.0;
+    sc_1s.cpa_power_mw = Some(33_000);
+    sc_1s.pps_unlock_orig_ma = Some(7400);
+    sc_1s.start_soc = 35.0;
+    sc_1s.start_temp_01c = 300.0;
+    sc_1s.duration_s = 120.0;
+    sc_1s.cfg_override = Some(cfg_plf);
+    let rep_1s = run_closed_loop_sim(&sc_1s);
+    assert!(rep_1s.saw_pps_unlock_on);
+    assert!(
+        rep_1s.peak_bus_ma >= 4800,
+        "PLF110 1S 55W unlock must reach ~5000mA bus, got peak={}",
+        rep_1s.peak_bus_ma
+    );
+    assert_eq!(rep_1s.failsafe_events, 0);
+
+    // 5. Single-path 3000mA CP SKU (PHZ110): must refuse unlock even if PPS_55W_UNLOCK=1 is hand-edited!
+    let (pol_phz, mut cfg_phz, _) = policy_and_config_for_model("PHZ110");
+    assert!(!pol_phz.pps_55w_unlockable, "PHZ110 3A-CP must NOT be unlockable");
+    cfg_phz.pps_55w_unlock = 1;
+    cfg_phz.pps_cap_max = 5000;
+    let mut sc_phz = sc_5a.clone();
+    sc_phz.model = "PHZ110";
+    sc_phz.cfg_override = Some(cfg_phz);
+    let rep_phz = run_closed_loop_sim(&sc_phz);
+    assert!(!rep_phz.saw_pps_unlock_on, "PHZ110 must never arm pps_unlock_55w");
+    assert!(
+        rep_phz.peak_bus_ma <= 3050,
+        "PHZ110 must stay capped at 3000mA, got peak={}",
+        rep_phz.peak_bus_ma
+    );
+}
+
+#[test]
+fn sim_34_pps_55w_unlock_respects_night_thermal_ceiling() {
+    // Regression guard for P0 semantic integration conflict:
+    // PKR110 (33W-DTBO) with PPS_55W_UNLOCK=1 + NIGHT_THERMAL_ENABLE=1 (day 45.0°C / night 38.0°C)
+    // starting at 39.5°C inside the night window: tick-2 cap lift (3000->5000mA) MUST NOT lift
+    // `thermal.ith_cur` to 5000mA against the 38.0°C night target! Once the night window exits
+    // back to daytime 45.0°C, current must smoothly recover past 3000mA.
+    let (_, mut cfg, _) = policy_and_config_for_model("PKR110");
+    cfg.pps_55w_unlock = 1;
+    cfg.pps_cap_max = 5000;
+    cfg.thermal_target = 450;
+    cfg.night_thermal_enable = 1;
+    cfg.night_thermal_target = 380;
+
+    let mut sc_night = SimScenario::base_op13(8, 55_000);
+    sc_night.model = "PKR110";
+    sc_night.cpa_power_mw = Some(33_000);
+    sc_night.pps_unlock_orig_ma = Some(4400);
+    sc_night.start_soc = 35.0;
+    sc_night.start_temp_01c = 400.0;
+    sc_night.ambient_temp_01c = 360.0;
+    sc_night.duration_s = 240.0;
+    sc_night.night_window_s = Some((0.0, 90.0));
+    sc_night.cfg_override = Some(cfg);
+
+    let rep = run_closed_loop_sim(&sc_night);
+    assert_eq!(rep.failsafe_events, 0, "rep={:?}", rep);
+    assert!(rep.saw_pps_unlock_on, "PPS 55W hook should arm on PKR110");
+    assert!(
+        rep.night_max_target_ma <= 3050,
+        "tick-2 55W unlock above night target (40.0C > 38.0C) must NOT yank target to 5000mA, got night_max={}",
+        rep.night_max_target_ma
+    );
+    assert!(
+        rep.night_min_target_ma < 2500,
+        "night 38.0C target must actively derate below 2500mA, got night_min={}",
+        rep.night_min_target_ma
+    );
+    assert!(
+        rep.post_night_peak_target_ma >= 3400,
+        "exiting night window back to 45.0C must recover unlocked PPS current upward, got post_peak={}",
         rep.post_night_peak_target_ma
     );
 }

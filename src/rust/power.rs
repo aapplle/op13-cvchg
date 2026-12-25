@@ -23,6 +23,9 @@ pub struct ProtoCapReq {
     pub svooc_cap_max: i64,
     pub adapter_imax: i64,
     pub ufcs_base_max: i64,
+    /// True only when a 33W-DTBO PPS-unlockable SKU has `PPS_55W_UNLOCK=1` AND kernel
+    /// `pps_unlock_stat` confirms the 55W cell OCP alignment is active (fail-closed).
+    pub pps_55w_unlock_active: bool,
 }
 
 /// Strictly monotonic 11V-bus current lookup table from adapter power (mW).
@@ -140,7 +143,14 @@ pub fn cap_for_proto_req(req: ProtoCapReq) -> Option<ProtoCap> {
     if req.adp_mw <= 0 || req.cpa_mw <= 0 {
         return None;
     }
-    let power_mw = req.adp_mw.min(req.cpa_mw);
+    let power_mw = if req.chgtype == 8 && req.pps_55w_unlock_active {
+        // 33W-DTBO SKU with verified runtime 55W OCP alignment: `cpa_mw` is DTBO-capped at 33000 mW
+        // while `adp_mw` reflects real USB-PD APDO capability (55000 mW on 5A charger+cable,
+        // 33000 mW on 3A charger/cable). Clamp at 55000 mW (5000 mA) to stay inside 55W OCP envelope.
+        req.adp_mw.min(55_000)
+    } else {
+        req.adp_mw.min(req.cpa_mw)
+    };
     let mut cap = cap_from_power(power_mw);
     if cap > max_cap_ma {
         cap = max_cap_ma;
@@ -196,31 +206,15 @@ pub fn cap_for_proto_with_imax(
         svooc_cap_max: 0,
         adapter_imax,
         ufcs_base_max: 0,
+        pps_55w_unlock_active: false,
     })
 }
 
-pub fn cap_for_proto(
-    env: &SysEnv,
-    chgtype: i64,
-    adp_mw: i64,
-    cpa_mw: i64,
-    ufcs_cap_max: i64,
-    pps_cap_max: i64,
-    svooc_cap_max: i64,
-) -> Option<ProtoCap> {
-    let (adapter_imax, ufcs_base_max) = if chgtype == 15 {
-        read_ufcs_cap_voters(env)
-    } else {
-        (0, 0)
-    };
-    cap_for_proto_req(ProtoCapReq {
-        chgtype,
-        adp_mw,
-        cpa_mw,
-        ufcs_cap_max,
-        pps_cap_max,
-        svooc_cap_max,
-        adapter_imax,
-        ufcs_base_max,
-    })
+pub fn cap_for_proto(env: &SysEnv, mut req: ProtoCapReq) -> Option<ProtoCap> {
+    if req.chgtype == 15 {
+        let (adapter_imax, ufcs_base_max) = read_ufcs_cap_voters(env);
+        req.adapter_imax = adapter_imax;
+        req.ufcs_base_max = ufcs_base_max;
+    }
+    cap_for_proto_req(req)
 }

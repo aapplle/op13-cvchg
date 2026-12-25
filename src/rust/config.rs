@@ -46,6 +46,8 @@ pub struct Config {
     pub svooc_cv_enable: u8,
     pub ufcs_cap_max: i64,
     pub pps_cap_max: i64,
+    /// Opt-in runtime 55W PPS unlock for 33W-DTBO SKUs with >= 5A CP hardware (`0`=off, `1`=on).
+    pub pps_55w_unlock: u8,
     pub svooc_cap_max: i64,
     pub soc_cv_only: i64,
     pub vbat_cv_only: i64,
@@ -145,6 +147,7 @@ impl Config {
             svooc_cv_enable: 1,
             ufcs_cap_max: policy.ufcs_cap_max.0,
             pps_cap_max: policy.pps_cap_max.0,
+            pps_55w_unlock: 0,
             svooc_cap_max: policy.svooc_cap_max().0,
             soc_cv_only: 85,
             vbat_cv_only: policy.setpoint.0,
@@ -235,6 +238,7 @@ impl Config {
             "NIGHT_THERMAL_START" => self.night_thermal_start = parse_num(val)?,
             "NIGHT_THERMAL_END" => self.night_thermal_end = parse_num(val)?,
             "NIGHT_THERMAL_TARGET" => self.night_thermal_target = parse_num(val)?,
+            "PPS_55W_UNLOCK" => self.pps_55w_unlock = parse_bool(val)?,
             "THERMAL_TARGET" => self.thermal_target = parse_num(val)?,
             "DERATE_FLOOR_MA" => self.derate_floor_ma = parse_num(val)?,
             "SHELL_TEMP_INJECT_VAL" => self.shell_temp_inject_val = parse_num(val)?,
@@ -387,6 +391,9 @@ impl Config {
         }
         if !(500..=PPS_CAP_MAX_LIMIT).contains(&self.pps_cap_max) {
             self.pps_cap_max = max_pps_cap.clamp(500, PPS_CAP_MAX_LIMIT);
+        }
+        if self.pps_55w_unlock > 1 {
+            self.pps_55w_unlock = 0;
         }
         if self.svooc_cv_enable > 1 {
             self.svooc_cv_enable = 1;
@@ -609,6 +616,9 @@ impl Config {
         if !(500..=PPS_CAP_MAX_LIMIT).contains(&self.pps_cap_max) {
             return err("invalid_value", "PPS_CAP_MAX");
         }
+        if self.pps_55w_unlock > 1 {
+            return err("invalid_value", "PPS_55W_UNLOCK");
+        }
         if !(500..=SVOOC_CAP_MAX_LIMIT).contains(&self.svooc_cap_max) {
             return err("invalid_value", "SVOOC_CAP_MAX");
         }
@@ -704,7 +714,7 @@ impl Config {
 
     pub fn emit_cfg_kv(&self) -> String {
         let mut s = String::with_capacity(1280);
-        let pairs: [(&str, i64); 52] = [
+        let pairs: [(&str, i64); 53] = [
             ("CFG_THERMAL_TARGET", self.thermal_target),
             ("CFG_DERATE_FLOOR_MA", self.derate_floor_ma),
             ("CFG_NIGHT_THERMAL_ENABLE", self.night_thermal_enable as i64),
@@ -724,6 +734,7 @@ impl Config {
             ("CFG_LADDER_HOOK_ENABLE", self.ladder_hook_enable as i64),
             ("CFG_UFCS_CAP_MAX", self.ufcs_cap_max),
             ("CFG_PPS_CAP_MAX", self.pps_cap_max),
+            ("CFG_PPS_55W_UNLOCK", self.pps_55w_unlock as i64),
             ("CFG_SVOOC_CAP_MAX", self.svooc_cap_max),
             ("CFG_SOC_CV_ONLY", self.soc_cv_only),
             ("CFG_VBAT_CV_ONLY", self.vbat_cv_only),
@@ -1085,6 +1096,7 @@ pub fn render_default_conf_for_policy(policy: &DevicePolicy) -> String {
          UFCS_CAP_MAX={ufcs_cap_max}\n\
          # 三方 PPS 11V 总线 IBUS 上限（500..6000，与机型表及 UFCS/SVOOC 解耦；本机 DTBO 默认 {pps_cap_max}）\n\
          PPS_CAP_MAX={pps_cap_max}\n\
+         # PPS_55W_UNLOCK={pps_55w_unlock}  # 仅硬件具备 5A+ 电荷泵但原厂锁 33W PPS 机型有效：免刷 DTBO 运行期对齐 55W 电芯 OCP（保留原厂过流保护，3A 线自动回落 33W）\n\
          # SVOOC_CAP_MAX={svooc_cap_max}  # SVOOC 11V 总线 IBUS 上限（500..12700，100mA 步进）\n\
          # MAX_REENGAGE={max_reengage}\n\
          \n\
@@ -1161,6 +1173,7 @@ pub fn render_default_conf_for_policy(policy: &DevicePolicy) -> String {
         engage_resume_temp = cfg.engage_resume_temp,
         ufcs_cap_max = cfg.ufcs_cap_max,
         pps_cap_max = cfg.pps_cap_max,
+        pps_55w_unlock = cfg.pps_55w_unlock,
         svooc_cap_max = cfg.svooc_cap_max,
         max_reengage = cfg.max_reengage,
         series_str = series_str,

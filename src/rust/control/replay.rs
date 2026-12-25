@@ -570,6 +570,7 @@ fn replay_csv_records(
             warm_stat: None,
             svooc_stat,
             tfg_stat: None,
+            pps_unlock_stat: None,
             cvchg_loaded: true,
             plc_on: row.note == "PLC_BYPASS",
             plc_status: if row.note == "PLC_BYPASS" {
@@ -889,6 +890,7 @@ fn replay_csv_counterfactual(
             warm_stat: None,
             svooc_stat,
             tfg_stat: None,
+            pps_unlock_stat: None,
             cvchg_loaded: true,
             plc_on: row.note == "PLC_BYPASS",
             plc_status: if row.note == "PLC_BYPASS" {

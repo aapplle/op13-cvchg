@@ -479,6 +479,74 @@ pub fn read_tfg_stat(env: &SysEnv) -> Option<TfgStat> {
     parse_tfg_stat(&raw)
 }
 
+/// Parsed kernel `/sys/module/cvchg/parameters/pps_unlock_stat` (8-col ABI>=10).
+/// Format: `scan_ok captured active orig_ma cur_ma target_ma canary patched`
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PpsUnlockStat {
+    pub scan_ok: bool,
+    pub captured: bool,
+    pub active: bool,
+    pub orig_ma: i64,
+    pub cur_ma: i64,
+    pub target_ma: i64,
+    pub canary: bool,
+    pub patched: i64,
+}
+
+impl PpsUnlockStat {
+    /// True when kernel OCP alignment is verified active (or stock threshold already >= target),
+    /// live `cur_ma` meets the target, and runtime canary has not tripped. Fail-closed otherwise.
+    pub const fn is_ready_for_target(&self, want_target_ma: i64) -> bool {
+        want_target_ma > 0
+            && self.scan_ok
+            && self.captured
+            && !self.canary
+            && self.cur_ma >= want_target_ma
+            && (self.active || self.orig_ma >= want_target_ma)
+    }
+}
+
+/// Single source of truth for whether runtime 55W PPS unlock is verified active for this tick/status.
+/// Fail-closed whenever `PPS_ENABLE=0`, `PPS_55W_UNLOCK=0`, SKU is not unlockable, `cvchg.ko` is absent,
+/// or kernel `pps_unlock_stat` has not verified active OCP alignment without canary trip.
+pub fn pps_55w_unlock_active(
+    chgtype: i64,
+    cfg: &Config,
+    policy: &DevicePolicy,
+    cvchg_loaded: bool,
+    stat: Option<PpsUnlockStat>,
+) -> bool {
+    chgtype == FastProto::Pps.chgtype()
+        && cfg.pps_enable == 1
+        && cfg.pps_55w_unlock == 1
+        && policy.pps_55w_unlockable
+        && cvchg_loaded
+        && stat.is_some_and(|st| st.is_ready_for_target(policy.pps_ibat_over_target_ma()))
+}
+
+pub fn parse_pps_unlock_stat(raw: &str) -> Option<PpsUnlockStat> {
+    let parts: Vec<&str> = raw.split_whitespace().collect();
+    if parts.len() < 8 {
+        return None;
+    }
+    let num = |i: usize| -> Option<i64> { parse_i64_strict(parts.get(i).copied()?) };
+    Some(PpsUnlockStat {
+        scan_ok: num(0)? != 0,
+        captured: num(1)? != 0,
+        active: num(2)? != 0,
+        orig_ma: num(3)?,
+        cur_ma: num(4)?,
+        target_ma: num(5)?,
+        canary: num(6)? != 0,
+        patched: num(7)?,
+    })
+}
+
+pub fn read_pps_unlock_stat(env: &SysEnv) -> Option<PpsUnlockStat> {
+    let raw = read_trimmed(&env.cvchg_param_dir.join("pps_unlock_stat"))?;
+    parse_pps_unlock_stat(&raw)
+}
+
 /// Unified high-temperature handover & hook ceiling bounds (single source of truth across
 /// `control/`, `service.rs`, and `webui.rs`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -13,10 +13,11 @@ use std::time::Duration;
 
 use crate::config::{conf_update_keys, conf_write_default, load_config_and_policy, Config};
 use crate::control::{
-    effective_temp_bounds_with_svooc, parse_svooc_stat, parse_warm_stat, read_effective_temp_bounds,
+    effective_temp_bounds_with_svooc, parse_pps_unlock_stat, parse_svooc_stat, parse_warm_stat,
+    pps_55w_unlock_active, read_effective_temp_bounds,
 };
 use crate::device::{DevicePolicy, PlatformCaps};
-use crate::power::cap_for_proto;
+use crate::power::{cap_for_proto, ProtoCapReq};
 use crate::sys::{
     clear_all_forces, clear_control_forces, clear_kernel_hooks, cvchg_loaded, find_cmd,
     find_module_pids, find_module_pids_fast, format_compact_ts, format_ymd_hms, ht_hold_clear,
@@ -238,6 +239,7 @@ pub fn cmd_status(env: &SysEnv) -> String {
     .as_u8();
     let hook_warm = read_hook("warm_hook");
     let hook_pdo = read_hook("pdo_hook");
+    let hook_pps_unlock = read_hook("pps_unlock_55w");
     let hook_svooc_full = read_hook("svooc_full_hook");
     let hook_svooc_warm = read_hook("svooc_warm_hook");
     let svooc_ibus_ma = read_num_val(&env.cvchg_param_dir.join("svooc_ibus_ma"));
@@ -248,6 +250,8 @@ pub fn cmd_status(env: &SysEnv) -> String {
     let pdo_stat = read_trimmed(&env.cvchg_param_dir.join("pdo_stat")).unwrap_or_default();
     let svooc_stat = read_trimmed(&env.cvchg_param_dir.join("svooc_stat")).unwrap_or_default();
     let tfg_stat = read_trimmed(&env.cvchg_param_dir.join("tfg_stat")).unwrap_or_default();
+    let pps_unlock_stat =
+        read_trimmed(&env.cvchg_param_dir.join("pps_unlock_stat")).unwrap_or_default();
 
     let mut puc_patched: u64 = 0;
     let mut puc_skipped: u64 = 0;
@@ -305,14 +309,26 @@ pub fn cmd_status(env: &SysEnv) -> String {
 
     let adp_pw = read_num_val(&env.adp_file);
     let cpa_pw = read_num_val(&env.cpa_file);
+    let pps_unlock_active = pps_55w_unlock_active(
+        chgtype,
+        &cfg,
+        &policy,
+        hook_ld == 1,
+        parse_pps_unlock_stat(&pps_unlock_stat),
+    );
     let dyn_cap = cap_for_proto(
         env,
-        chgtype,
-        adp_pw,
-        cpa_pw,
-        cfg.ufcs_cap_max,
-        cfg.pps_cap_max,
-        cfg.svooc_cap_max,
+        ProtoCapReq {
+            chgtype,
+            adp_mw: adp_pw,
+            cpa_mw: cpa_pw,
+            ufcs_cap_max: cfg.ufcs_cap_max,
+            pps_cap_max: cfg.pps_cap_max,
+            svooc_cap_max: cfg.svooc_cap_max,
+            adapter_imax: 0,
+            ufcs_base_max: 0,
+            pps_55w_unlock_active: pps_unlock_active,
+        },
     )
     .map(|p| p.cap_ma)
     .unwrap_or(0);
@@ -653,6 +669,7 @@ pub fn cmd_status(env: &SysEnv) -> String {
     out.push_str(&format!("LADDER_HOOK={}\n", hook_ladder));
     out.push_str(&format!("WARM_HOOK={}\n", hook_warm));
     out.push_str(&format!("PDO_HOOK={}\n", hook_pdo));
+    out.push_str(&format!("PPS_UNLOCK_55W={}\n", hook_pps_unlock));
     out.push_str(&format!("SVOOC_FULL_HOOK={}\n", hook_svooc_full));
     out.push_str(&format!("SVOOC_WARM_HOOK={}\n", hook_svooc_warm));
     out.push_str(&format!("SVOOC_IBUS_MA={}\n", svooc_ibus_ma));
@@ -663,6 +680,7 @@ pub fn cmd_status(env: &SysEnv) -> String {
     out.push_str(&format!("PDO_STAT={}\n", pdo_stat));
     out.push_str(&format!("SVOOC_STAT={}\n", svooc_stat));
     out.push_str(&format!("TFG_STAT={}\n", tfg_stat));
+    out.push_str(&format!("PPS_UNLOCK_STAT={}\n", pps_unlock_stat));
     out.push_str(&format!("PUC_PATCHED={}\n", puc_patched));
     out.push_str(&format!("PUC_SKIPPED={}\n", puc_skipped));
     out.push_str(&format!("VBAT_MV={}\n", vbat_mv));
@@ -716,6 +734,18 @@ pub fn cmd_status(env: &SysEnv) -> String {
         u8::from(policy.ufcs_below_svooc())
     ));
     out.push_str(&format!("POLICY_PPS_CAP_MAX={}\n", policy.pps_cap_max.0));
+    out.push_str(&format!(
+        "POLICY_PPS_55W_UNLOCKABLE={}\n",
+        u8::from(policy.pps_55w_unlockable)
+    ));
+    out.push_str(&format!(
+        "POLICY_PPS_CP_MAX_MA={}\n",
+        policy.pps_cp_max_ma.unwrap_or(0)
+    ));
+    out.push_str(&format!(
+        "POLICY_PPS_IBAT_TARGET_MA={}\n",
+        policy.pps_ibat_over_target_ma()
+    ));
     out.push_str(&format!(
         "POLICY_SVOOC_CAP_MAX={}\n",
         policy.svooc_cap_max().0

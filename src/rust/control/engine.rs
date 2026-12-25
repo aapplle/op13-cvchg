@@ -16,8 +16,9 @@ use crate::control::proto::{compute_pps_envelope, FastProto, PpsEnvContext, PpsE
 use crate::control::thermal::{TfgGuardState, ThermalInput, ThermalState};
 use crate::control::thresholds::{
     compute_eff_thresholds_full, desired_ladder_mode, effective_temp_bounds_with_svooc,
-    should_conservative_engage, timer_reset_floor, EffThresholds, FullTermOutcome, FullTermSample,
-    FullTermTracker, KernelSafetyParseResult, KernelSafetyShadowTracker, LadderMode,
+    pps_55w_unlock_active as eval_pps_55w_unlock_active, should_conservative_engage,
+    timer_reset_floor, EffThresholds, FullTermOutcome, FullTermSample, FullTermTracker,
+    KernelSafetyParseResult, KernelSafetyShadowTracker, LadderMode, PpsUnlockStat,
     SustainedPeakTracker, SvoocStat, TempBounds, TfgStat, TrThrottleObs, TrThrottleTracker,
     TrVerify, TrVerifyOutcome, WarmStat,
 };
@@ -121,10 +122,12 @@ pub struct HealthSample {
     pub warm_stat_raw: Option<String>,
     pub pdo_stat: Option<String>,
     pub svooc_stat_raw: Option<String>,
+    pub pps_unlock_stat_raw: Option<String>,
     pub ladder_mode: LadderMode,
     pub full_hook_on: bool,
     pub warm_hook_on: bool,
     pub pdo_hook_on: bool,
+    pub pps_unlock_on: bool,
     pub svooc_full_on: bool,
     pub svooc_warm_on: bool,
     pub svooc_init_cap_ma: i64,
@@ -143,6 +146,7 @@ pub struct TickObs {
     pub warm_stat: Option<WarmStat>,
     pub svooc_stat: Option<SvoocStat>,
     pub tfg_stat: Option<TfgStat>,
+    pub pps_unlock_stat: Option<PpsUnlockStat>,
     pub cvchg_loaded: bool,
     pub plc_on: bool,
     pub plc_status: String,
@@ -166,6 +170,7 @@ impl Default for TickObs {
             warm_stat: None,
             svooc_stat: None,
             tfg_stat: None,
+            pps_unlock_stat: None,
             cvchg_loaded: true,
             plc_on: false,
             plc_status: String::new(),
@@ -206,6 +211,8 @@ pub struct DesiredHooks {
     pub ladder_mv: i64,
     pub warm: bool,
     pub pdo: bool,
+    pub pps_unlock_55w: bool,
+    pub pps_ibat_target_ma: i64,
     pub svooc_full: bool,
     pub svooc_warm: bool,
     /// Pre-armed first-handshake SVOOC unlock cap (`svooc_init_cap_ma`, 0 = off).
@@ -220,6 +227,7 @@ impl DesiredHooks {
             || self.ladder.is_active()
             || self.warm
             || self.pdo
+            || self.pps_unlock_55w
             || self.svooc_full
             || self.svooc_warm
             || self.svooc_init_cap_ma > 0
@@ -992,6 +1000,19 @@ impl ControlEngine {
             0
         };
 
+        let pps_unlock_55w = cvchg_loaded
+            && self.batt.charge_type == FastProto::Pps.chgtype()
+            && self.caps.has_pps_curr
+            && self.policy.pps_55w_unlockable
+            && self.cfg.pps_enable == 1
+            && self.cfg.pps_55w_unlock == 1
+            && (allow_ufcs_pps || (gates.warm && !exiting));
+        let pps_ibat_target_ma = if pps_unlock_55w {
+            self.policy.pps_ibat_over_target_ma()
+        } else {
+            0
+        };
+
         DesiredHw {
             control,
             chg_disable: fs,
@@ -1005,6 +1026,8 @@ impl ControlEngine {
                 ladder_mv: self.eff.ladder_mv,
                 warm: gates.warm,
                 pdo: allow_ufcs_pps && self.batt.charge_type == 15,
+                pps_unlock_55w,
+                pps_ibat_target_ma,
                 svooc_full: allow_svooc && self.cfg.full_hook_enable == 1,
                 svooc_warm: gates.svooc_warm,
                 svooc_init_cap_ma,
@@ -1293,12 +1316,23 @@ impl ControlEngine {
         tfg_protect
     }
 
+    fn pps_55w_unlock_active(&self, obs: &TickObs) -> bool {
+        eval_pps_55w_unlock_active(
+            self.batt.charge_type,
+            &self.cfg,
+            &self.policy,
+            obs.cvchg_loaded,
+            obs.pps_unlock_stat,
+        )
+    }
+
     fn update_cap(&mut self, ev: &mut Vec<TickEvent>, obs: &TickObs) {
         let (adapter_imax, ufcs_base_max) = if self.batt.charge_type == 15 {
             (obs.adapter_imax, obs.ufcs_base_max)
         } else {
             (0, 0)
         };
+        let pps_55w_unlock_active = self.pps_55w_unlock_active(obs);
         match cap_for_proto_req(ProtoCapReq {
             chgtype: self.batt.charge_type,
             adp_mw: obs.adapter_power,
@@ -1308,20 +1342,37 @@ impl ControlEngine {
             svooc_cap_max: self.cfg.svooc_cap_max,
             adapter_imax,
             ufcs_base_max,
+            pps_55w_unlock_active,
         }) {
             Some(pc) => {
+                let prev_cap = self.cap_current;
                 self.cap_current = pc.cap_ma;
+                // When protocol cap rises mid-session (e.g. runtime 55W PPS unlock activating on tick 2
+                // or hot-raising PPS_CAP_MAX) while thermal PI was un-derated at the previous cap ceiling,
+                // lift `thermal.ith_cur` with the new cap so warming `slope60 > 0` cannot pin charging at 3A,
+                // strictly gated against the active (day/night) effective thermal target.
+                let eff_thermal_tgt = self.cfg.effective_thermal_target(self.session.night_active);
+                if prev_cap > 0
+                    && self.cap_current > prev_cap
+                    && self.session.thermal.init
+                    && self.session.thermal.ith_cur >= prev_cap
+                    && self.batt.batt_temp < eff_thermal_tgt - 5
+                {
+                    self.session.thermal.ith_cur = self.cap_current;
+                    self.session.thermal.ceil = self.cap_current;
+                }
                 if self.cap_current != self.cap_logged {
                     Self::log(
                         ev,
                         format!(
-                            "CAP proto={} power={} mW -> {} mA (ufcs_cap={} pps_cap={} svooc_cap={})",
+                            "CAP proto={} power={} mW -> {} mA (ufcs_cap={} pps_cap={} svooc_cap={}{})",
                             self.batt.charge_type,
                             pc.power_mw,
                             self.cap_current,
                             self.cfg.ufcs_cap_max,
                             self.cfg.pps_cap_max,
-                            self.cfg.svooc_cap_max
+                            self.cfg.svooc_cap_max,
+                            if pps_55w_unlock_active { " pps55w=1" } else { "" }
                         ),
                     );
                     self.cap_logged = self.cap_current;
@@ -1550,7 +1601,7 @@ impl ControlEngine {
         Self::log(
             &mut ev,
             format!(
-                "cvchg {} (Rust / {} {} soc={} kmi={} profile={}) start DRY_RUN={} thermal_tgt={} night={}/{:04}-{:04}->{} floor={} setpoint={} pps_sp={} pps_clamp={} fv={} red={} failsafe={} hold={} max_temp={} resume_temp={} cv_soc={} cv_vbat={} ufcs={} vooc={} pps={} svooc_cv={}(ap={}) bypass_buck={} ladder={}/+{}mv full_hook={} ufcs_cap={} pps_cap={} svooc_cap={} div={}",
+                "cvchg {} (Rust / {} {} soc={} kmi={} profile={}) start DRY_RUN={} thermal_tgt={} night={}/{:04}-{:04}->{} floor={} setpoint={} pps_sp={} pps_clamp={} fv={} red={} failsafe={} hold={} max_temp={} resume_temp={} cv_soc={} cv_vbat={} ufcs={} vooc={} pps={} pps55w={}/{} svooc_cv={}(ap={}) bypass_buck={} ladder={}/+{}mv full_hook={} ufcs_cap={} pps_cap={} svooc_cap={} div={}",
                 MODULE_VERSION, self.policy.model, self.policy.cell_series.as_str(),
                 self.policy.soc_vendor.as_str(), self.policy.kmi_key, self.policy.profile_label,
                 u8::from(obs.dry_run), self.cfg.thermal_target, self.cfg.night_thermal_enable,
@@ -1560,7 +1611,8 @@ impl ControlEngine {
                 self.cfg.fv_target, self.cfg.hard_red, self.cfg.failsafe,
                 self.cfg.failsafe_hold_ticks, tb.engage_max.0, tb.engage_resume.0,
                 self.cfg.soc_cv_only, self.cfg.vbat_cv_only, self.cfg.ufcs_enable,
-                self.cfg.vooc_enable, self.cfg.pps_enable, self.cfg.svooc_cv_enable,
+                self.cfg.vooc_enable, self.cfg.pps_enable, self.cfg.pps_55w_unlock,
+                u8::from(self.policy.pps_55w_unlockable), self.cfg.svooc_cv_enable,
                 u8::from(self.caps.has_ap_voocphy), self.cfg.bypass_force_buck,
                 self.cfg.ladder_hook_enable, self.cfg.ladder_mv_margin, self.cfg.full_hook_enable,
                 self.cfg.ufcs_cap_max, self.cfg.pps_cap_max, self.cfg.svooc_cap_max, self.cfg.votable_div
@@ -1796,8 +1848,6 @@ impl ControlEngine {
             );
         }
 
-        self.update_cap(ev, obs);
-        self.refresh_eff(obs.cvchg_loaded);
         let eff_night = self.cfg.night_thermal_enable == 1 && obs.night_active;
         if eff_night != self.session.night_active {
             self.session.night_active = eff_night;
@@ -1810,6 +1860,8 @@ impl ControlEngine {
                 ),
             );
         }
+        self.update_cap(ev, obs);
+        self.refresh_eff(obs.cvchg_loaded);
         if self.write_fail {
             return Some(self.exit_fatal(obs, ev, "WRITE_FAIL"));
         }
@@ -1850,16 +1902,18 @@ impl ControlEngine {
                 Self::log(
                     ev,
                     format!(
-                        "HEALTH tick hook_on={} full_on={} warm_on={} pdo_on={} sv_full={} sv_warm={} sv_init={} sh_inj={} plc={} type={} temp={} soc={} puc_stat=[{}] warm_stat=[{}] pdo_stat=[{}] svooc_stat=[{}]",
+                        "HEALTH tick hook_on={} full_on={} warm_on={} pdo_on={} pps55_on={} sv_full={} sv_warm={} sv_init={} sh_inj={} plc={} type={} temp={} soc={} puc_stat=[{}] warm_stat=[{}] pdo_stat=[{}] svooc_stat=[{}] pps_unlock_stat=[{}]",
                         hs.ladder_mode.as_u8(), u8::from(hs.full_hook_on), u8::from(hs.warm_hook_on),
-                        u8::from(hs.pdo_hook_on), u8::from(hs.svooc_full_on), u8::from(hs.svooc_warm_on),
+                        u8::from(hs.pdo_hook_on), u8::from(hs.pps_unlock_on),
+                        u8::from(hs.svooc_full_on), u8::from(hs.svooc_warm_on),
                         hs.svooc_init_cap_ma, u8::from(hs.shell_inject_on),
                         u8::from(matches!(self.phase, ChargePhase::Hold(HoldState::PlcBypass { .. }))),
                         b.charge_type, b.batt_temp, b.ui_soc,
                         hs.puc_stat.as_deref().unwrap_or(""),
                         hs.warm_stat_raw.as_deref().unwrap_or(""),
                         hs.pdo_stat.as_deref().unwrap_or(""),
-                        hs.svooc_stat_raw.as_deref().unwrap_or("")
+                        hs.svooc_stat_raw.as_deref().unwrap_or(""),
+                        hs.pps_unlock_stat_raw.as_deref().unwrap_or("")
                     ),
                 );
                 if let Some(ref ps) = hs.puc_stat {

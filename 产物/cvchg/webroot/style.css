@@ -680,6 +680,7 @@ html.modal-open, body.modal-open { overflow: hidden; }
   background: var(--coui-divider);
   margin: 0 22px;
 }
+.list-sep[hidden] { display: none; }
 .menu-row {
   width: 100%;
   border: none;
@@ -864,6 +865,7 @@ html.modal-open, body.modal-open { overflow: hidden; }
   gap: 14px;
   padding: 15px 20px;
 }
+.switch-row[hidden] { display: none; }
 .switch-text { flex: 1; min-width: 0; }
 .switch-title-line {
   display: flex;

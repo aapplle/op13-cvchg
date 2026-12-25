@@ -1140,11 +1140,13 @@ pub fn run_service(mut env: SysEnv) -> i32 {
                 read_trimmed(&env.cvchg_param_dir.join("pdo_stat")).unwrap_or_else(|| "NA".into());
             let svs = read_trimmed(&env.cvchg_param_dir.join("svooc_stat"))
                 .unwrap_or_else(|| "NA".into());
+            let pus = read_trimmed(&env.cvchg_param_dir.join("pps_unlock_stat"))
+                .unwrap_or_else(|| "NA".into());
             append_log(
                 &log_path,
                 &format!(
-                    "hooks ready: puc_stat={} warm_stat={} pdo_stat={} svooc_stat={}",
-                    ps, ws, pds, svs
+                    "hooks ready: puc_stat={} warm_stat={} pdo_stat={} svooc_stat={} pps_unlock_stat={}",
+                    ps, ws, pds, svs, pus
                 ),
             );
         }

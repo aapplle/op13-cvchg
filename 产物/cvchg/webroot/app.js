@@ -160,6 +160,7 @@
     ["UFCS_ENABLE",        "ufcsSwitch",        1],
     ["VOOC_ENABLE",        "voocSwitch",        1],
     ["PPS_ENABLE",         "ppsSwitch",         1],
+    ["PPS_55W_UNLOCK",     "pps55wSwitch",      0],
     ["TIMER_RESET_ENABLE", "timerResetSwitch",  1],
     ["SHELL_TEMP_INJECT",  "shellInjectSwitch", 1],
     ["BYPASS_FORCE_BUCK",  "bypassBuckSwitch",  0],
@@ -907,6 +908,25 @@
     return { valid: true, ok: p[0] === "1", temp01: num(p[1], 0), seq: num(p[2], 0) };
   }
 
+  // pps_unlock_stat = "scan_ok captured active orig_ma cur_ma target_ma canary patched"
+  function parsePpsUnlockStat(d) {
+    var p = String((d && d.PPS_UNLOCK_STAT) || "").trim().split(/\s+/);
+    if (p.length < 8) {
+      return { valid: false, scanOk: false, captured: false, active: false, origMa: 0, curMa: 0, targetMa: 0, canary: false, patched: 0 };
+    }
+    return {
+      valid: true,
+      scanOk: p[0] === "1",
+      captured: p[1] === "1",
+      active: p[2] === "1",
+      origMa: num(p[3], 0),
+      curMa: num(p[4], 0),
+      targetMa: num(p[5], 0),
+      canary: p[6] === "1",
+      patched: num(p[7], 0)
+    };
+  }
+
   function describeShellInject(d, ctx) {
     var shInjOn = d.CFG_SHELL_TEMP_INJECT !== "0";
     var shNodeOk = d.CAPS_SHELL_INJECT !== "0" && d.SHELL_INJECT_NODE_OK !== "0";
@@ -1313,6 +1333,52 @@
       setProtoMissingPill("ppsNodePill");
     }
 
+    var pps55Unlockable = d.POLICY_PPS_55W_UNLOCKABLE === "1";
+    var pps55Row = $("pps55wRow");
+    var pps55Sep = $("pps55wSep");
+    if (pps55Row) pps55Row.hidden = !pps55Unlockable;
+    if (pps55Sep) pps55Sep.hidden = !pps55Unlockable;
+    if (pps55Unlockable) {
+      var p55CfgOn = d.CFG_PPS_55W_UNLOCK === "1";
+      var p55Sw = $("pps55wSwitch");
+      if (p55Sw) p55Sw.disabled = !ctx.hookLoaded && !p55CfgOn;
+      var p55St = parsePpsUnlockStat(d);
+      var p55TgtMa = num(d.POLICY_PPS_IBAT_TARGET_MA, d.CELL_SERIES === "1" ? 11400 : 6400);
+      var p55CpMa = num(d.POLICY_PPS_CP_MAX_MA, 0);
+      setText(
+        "pps55wDesc",
+        "免刷 DTBO 对齐 55W 电芯过流红线（" + (p55TgtMa / 1000).toFixed(1) + "A OCP" +
+          (p55CpMa > 0 ? (" · CP 通路 " + (p55CpMa / 1000).toFixed(1) + "A") : "") +
+          "，3A 线自动守 33W；状态栏可能仍显示 33W）"
+      );
+      var p55Pill = $("pps55wPill");
+      if (p55Pill) {
+        p55Pill.className = "mini-tag";
+        if (!ctx.hookLoaded) {
+          p55Pill.classList.add("amber");
+          p55Pill.textContent = "内核未加载";
+        } else if (p55St.valid && p55St.canary) {
+          p55Pill.classList.add("red");
+          p55Pill.textContent = "金丝雀熔断(守33W)";
+        } else if (p55St.valid && !p55St.scanOk) {
+          p55Pill.classList.add("amber");
+          p55Pill.textContent = "指纹未匹配";
+        } else if (p55St.valid && p55St.active) {
+          p55Pill.classList.add("green");
+          p55Pill.textContent = "已生效 " + (p55St.curMa / 1000).toFixed(1) + "A";
+        } else if (p55CfgOn && ctx.isHt) {
+          p55Pill.classList.add("amber");
+          p55Pill.textContent = "高温已还原";
+        } else if (p55CfgOn) {
+          p55Pill.classList.add("blue");
+          p55Pill.textContent = d.PPS_UNLOCK_55W === "1" ? "等待 PPS 触发" : "已开启待命";
+        } else {
+          p55Pill.classList.add("gray");
+          p55Pill.textContent = "未启用";
+        }
+      }
+    }
+
     var csPill = $("cellSeriesPill");
     if (csPill) {
       var effS = (d.CELL_SERIES === "1" || d.CELL_SERIES === "2") ? d.CELL_SERIES : "2";
@@ -1526,6 +1592,7 @@
     d.CFG_UFCS_ENABLE = d.CFG_UFCS_ENABLE === "0" ? "0" : "1";
     d.CFG_VOOC_ENABLE = d.CFG_VOOC_ENABLE === "0" ? "0" : "1";
     d.CFG_PPS_ENABLE  = d.CFG_PPS_ENABLE  === "0" ? "0" : "1";
+    d.CFG_PPS_55W_UNLOCK = d.CFG_PPS_55W_UNLOCK === "1" ? "1" : "0";
     d.CFG_SVOOC_CV_ENABLE    = d.CFG_SVOOC_CV_ENABLE    === "0" ? "0" : "1";
     d.CFG_TIMER_RESET_ENABLE = d.CFG_TIMER_RESET_ENABLE === "0" ? "0" : "1";
     d.CFG_FULL_HOOK_ENABLE   = d.CFG_FULL_HOOK_ENABLE   === "0" ? "0" : "1";
@@ -2507,9 +2574,9 @@
       var l = lines[i];
       if (!l) continue;
       if (f === "events") {
-        if (/ENGAGE|RE-ENGAGE|CAP |CV_ONLY|CV_UNLATCH|HIGH_SOC_GENTLE_RAMP|HIGH_TEMP_RELEASE|HIGH_TEMP_HOLD|HIGH_TEMP_BOOT_HOLD|HIGH_TEMP_RESUME|LOW_TEMP_RELEASE|LOW_TEMP_HOLD|LOW_TEMP_RESUME|HIGH_R_MODE|IR_DROP_HOLD|KERNEL_SAFETY|TFG_PROTECT|ADSP_VOOC_ASSIST|TIMER_RESET|TR_VERIFY|TR_LATCH|SVOOC_TR_VERIFY|SVOOC_TR_LATCH|PPS_FLOOR_RELIEF|TERMINATE|DONE_FULL_RESUME|WARM_HOOK|FULL_HOOK|LADDER_HOOK|LADDER_MV|PDO_HOOK|SVOOC_FULL_HOOK|SVOOC_WARM_HOOK|PLC_BYPASS|PLC_RESUME|SHELL_INJECT|BYPASS_FORCE_BUCK|BUS_DROP|DROP_RESET|DROP_DECAY|FAILSAFE|SOFT_CAP_LOCKED|HARD_RED|EMERG|PROTO_SWITCH|PROTO_LOST|UFCS_ENABLE|VOOC_ENABLE|PPS_ENABLE|ALL_PROTOCOLS_DISABLED|NIGHT_THERMAL|THERMAL_ANCHOR|THERMAL_RECOVER|ADV_CAPTURE|STOP_AND_CLEAR|CONTROLLER_PANIC|start /.test(l)) filtered.push(l);
+        if (/ENGAGE|RE-ENGAGE|CAP |CV_ONLY|CV_UNLATCH|HIGH_SOC_GENTLE_RAMP|HIGH_TEMP_RELEASE|HIGH_TEMP_HOLD|HIGH_TEMP_BOOT_HOLD|HIGH_TEMP_RESUME|LOW_TEMP_RELEASE|LOW_TEMP_HOLD|LOW_TEMP_RESUME|HIGH_R_MODE|IR_DROP_HOLD|KERNEL_SAFETY|TFG_PROTECT|ADSP_VOOC_ASSIST|TIMER_RESET|TR_VERIFY|TR_LATCH|SVOOC_TR_VERIFY|SVOOC_TR_LATCH|PPS_FLOOR_RELIEF|PPS_UNLOCK_55W|TERMINATE|DONE_FULL_RESUME|WARM_HOOK|FULL_HOOK|LADDER_HOOK|LADDER_MV|PDO_HOOK|SVOOC_FULL_HOOK|SVOOC_WARM_HOOK|PLC_BYPASS|PLC_RESUME|SHELL_INJECT|BYPASS_FORCE_BUCK|BUS_DROP|DROP_RESET|DROP_DECAY|FAILSAFE|SOFT_CAP_LOCKED|HARD_RED|EMERG|PROTO_SWITCH|PROTO_LOST|UFCS_ENABLE|VOOC_ENABLE|PPS_ENABLE|ALL_PROTOCOLS_DISABLED|NIGHT_THERMAL|THERMAL_ANCHOR|THERMAL_RECOVER|ADV_CAPTURE|STOP_AND_CLEAR|CONTROLLER_PANIC|start /.test(l)) filtered.push(l);
       } else if (f === "warn") {
-        if (/FAILSAFE|SOFT_CAP_LOCKED|HARD_RED|EMERG|BUS_DROP|DROP_GATE|drop limit|HIGH_TEMP_RELEASE|HIGH_TEMP_HOLD|HIGH_TEMP_BOOT_HOLD|LOW_TEMP_RELEASE|LOW_TEMP_HOLD|HIGH_R_MODE|IR_DROP_HOLD|KERNEL_SAFETY|TFG_PROTECT|ADSP_VOOC_ASSIST_RELEASE|LADDER_HOOK_DEAD|ALL_PROTOCOLS_DISABLED|STOP_AND_CLEAR|CONTROLLER_PANIC|PANIC|FAIL|ERROR|MISSING|REPLUG|RELEASE_ALL|CLEANUP|PROTO_LOST|TR_LATCH|SVOOC_TR_LATCH|TIMER_RESET_GRACE_EXPIRED/.test(l)) filtered.push(l);
+        if (/FAILSAFE|SOFT_CAP_LOCKED|HARD_RED|EMERG|BUS_DROP|DROP_GATE|drop limit|HIGH_TEMP_RELEASE|HIGH_TEMP_HOLD|HIGH_TEMP_BOOT_HOLD|LOW_TEMP_RELEASE|LOW_TEMP_HOLD|HIGH_R_MODE|IR_DROP_HOLD|KERNEL_SAFETY|TFG_PROTECT|ADSP_VOOC_ASSIST_RELEASE|LADDER_HOOK_DEAD|PPS_UNLOCK_55W_CANARY|ALL_PROTOCOLS_DISABLED|STOP_AND_CLEAR|CONTROLLER_PANIC|PANIC|FAIL|ERROR|MISSING|REPLUG|RELEASE_ALL|CLEANUP|PROTO_LOST|TR_LATCH|SVOOC_TR_LATCH|TIMER_RESET_GRACE_EXPIRED/.test(l)) filtered.push(l);
       } else {
         filtered.push(l);
       }
@@ -3847,6 +3914,20 @@
     onEl("ufcsSwitch", "click", function () { handleProtoSwitchClick("ufcsSwitch"); });
     onEl("voocSwitch", "click", function () { handleProtoSwitchClick("voocSwitch"); });
     onEl("ppsSwitch", "click", function () { handleProtoSwitchClick("ppsSwitch"); });
+    onEl("pps55wSwitch", "click", function () {
+      var curOn = isSwitchOn("pps55wSwitch");
+      if (!state.status || state.status.POLICY_PPS_55W_UNLOCKABLE !== "1" || (!curOn && state.status.HOOK_LOADED !== "1")) return;
+      var nextOn = !curOn;
+      setSwitch("pps55wSwitch", nextOn);
+      if (nextOn && $("inPpsCapMax")) {
+        var curPpsCap = num($("inPpsCapMax").value, 3000);
+        if (curPpsCap <= 3000) {
+          $("inPpsCapMax").value = "5000";
+          toast("已同步将待保存的 PPS_CAP_MAX 提升至 5000mA，点击应用生效");
+        }
+      }
+      setDirty(isFormDirty());
+    });
     onEl("timerResetSwitch", "click", function () { togglePendingSwitch("timerResetSwitch"); });
     onEl("nightThermalSwitch", "click", function () { togglePendingSwitch("nightThermalSwitch"); });
     onEl("shellInjectSwitch", "click", function () {

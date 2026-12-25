@@ -65,9 +65,10 @@ use proto::TimerResetStrategy as TrStrategy;
 #[cfg(test)]
 pub use thermal::{thermal_anti_windup_margin, TfgGuardState, ThermalInput, ThermalState};
 pub use thresholds::{
-    effective_temp_bounds_with_svooc, file_meta_sig, parse_svooc_stat, parse_warm_stat,
-    read_effective_temp_bounds, read_proto_status_votes, read_svooc_stat, read_tfg_stat,
-    read_warm_stat, timer_reset_poll_should_break, LadderMode, SvoocSoftExitTracker,
+    effective_temp_bounds_with_svooc, file_meta_sig, parse_pps_unlock_stat, parse_svooc_stat,
+    parse_warm_stat, pps_55w_unlock_active, read_effective_temp_bounds, read_pps_unlock_stat,
+    read_proto_status_votes, read_svooc_stat, read_tfg_stat, read_warm_stat,
+    timer_reset_poll_should_break, LadderMode, SvoocSoftExitTracker,
     SVOOC_EXIT_LOW_VBUS_FALLBACK_MS,
 };
 #[cfg(test)]
@@ -77,9 +78,9 @@ pub use thresholds::{
     eval_timer_reset_throttle, ibat_to_ibus_ma, need_ladder_hook, parse_kernel_safety_votes,
     parse_tfg_stat, read_kernel_safety, should_conservative_engage, timer_reset_floor,
     timer_reset_peak_drop_req, EffThresholds, FullTermOutcome, FullTermSample, FullTermTracker,
-    KernelSafetyShadowTracker, SustainedPeakTracker, TrThrottleObs, TrThrottleTracker,
-    PPS_SAFE_CLAMP_NO_LADDER_MV, SUSTAINED_PEAK_WINDOW_MS, TR_DIP_RECOVERY_GRACE_MS,
-    TR_RECOVERY_RISE_MA, UFCS_PR_FULL_TABLE_MIN_TEMP_01C,
+    KernelSafetyShadowTracker, PpsUnlockStat, SustainedPeakTracker, TrThrottleObs,
+    TrThrottleTracker, PPS_SAFE_CLAMP_NO_LADDER_MV, SUSTAINED_PEAK_WINDOW_MS,
+    TR_DIP_RECOVERY_GRACE_MS, TR_RECOVERY_RISE_MA, UFCS_PR_FULL_TABLE_MIN_TEMP_01C,
 };
 
 use proto::FastProto as ActiveProto;
@@ -353,6 +354,8 @@ struct HwReconciler {
     ladder_mode: LadderMode,
     warm_on: bool,
     pdo_on: bool,
+    pps_unlock_on: bool,
+    pps_ibat_target_ma: i64,
     svooc_full_on: bool,
     svooc_warm_on: bool,
     svooc_init_cap_ma: i64,
@@ -362,10 +365,15 @@ struct HwReconciler {
     ladder_mode2_unsupported: bool,
     ladder_pr_fallback_logged: bool,
     svooc_canary_logged: bool,
+    pps_canary_logged: bool,
 }
 
 fn svooc_canary_tripped(env: &SysEnv) -> bool {
     read_num_val(&env.cvchg_param_dir.join("svooc_canary")) != 0
+}
+
+fn pps_unlock_canary_tripped(env: &SysEnv) -> bool {
+    read_pps_unlock_stat(env).is_some_and(|st| st.canary)
 }
 
 impl HwReconciler {
@@ -412,6 +420,8 @@ impl HwReconciler {
         self.ladder_mode = LadderMode::Off;
         self.warm_on = false;
         self.pdo_on = false;
+        self.pps_unlock_on = false;
+        self.pps_ibat_target_ma = 0;
         self.svooc_full_on = false;
         self.svooc_warm_on = false;
         let rearms = self.shell_inject.clear();
@@ -531,6 +541,54 @@ impl HwReconciler {
 
         sync_bool_hook(env, "warm_hook", h.warm, &mut self.warm_on, "WARM_HOOK");
         sync_bool_hook(env, "pdo_hook", h.pdo, &mut self.pdo_on, "PDO_HOOK");
+        let pps_u_path = env.cvchg_param_dir.join("pps_unlock_55w");
+        let pps_t_path = env.cvchg_param_dir.join("pps_ibat_target_ma");
+        if pps_u_path.exists() && pps_t_path.exists() {
+            let cur_u = parse_kernel_bool(&read_trimmed(&pps_u_path).unwrap_or_default());
+            let cur_t = read_num_val(&pps_t_path);
+            let pps_canary = h.pps_unlock_55w && pps_unlock_canary_tripped(env);
+            if pps_canary {
+                if !self.pps_canary_logged {
+                    self.pps_canary_logged = true;
+                    log_line("PPS_UNLOCK_55W_CANARY_TRIPPED -> disabling pps_unlock_55w");
+                }
+                if self.pps_unlock_on || cur_u || self.pps_ibat_target_ma != 0 || cur_t != 0 {
+                    let _ = cv_set(env, "pps_unlock_55w", "0");
+                    let _ = cv_set(env, "pps_ibat_target_ma", "0");
+                }
+                self.pps_unlock_on = false;
+                self.pps_ibat_target_ma = 0;
+            } else if h.pps_unlock_55w && h.pps_ibat_target_ma > 0 {
+                let tgt_ok = if cur_t == h.pps_ibat_target_ma
+                    && self.pps_ibat_target_ma == h.pps_ibat_target_ma
+                {
+                    true
+                } else {
+                    cv_set(env, "pps_ibat_target_ma", &h.pps_ibat_target_ma.to_string())
+                };
+                if tgt_ok {
+                    self.pps_ibat_target_ma = h.pps_ibat_target_ma;
+                    if (!self.pps_unlock_on || !cur_u) && cv_set(env, "pps_unlock_55w", "1") {
+                        self.pps_unlock_on = true;
+                        log_line(&format!(
+                            "PPS_UNLOCK_55W on ibat_target={}mA",
+                            h.pps_ibat_target_ma
+                        ));
+                    }
+                }
+            } else if self.pps_unlock_on || cur_u || self.pps_ibat_target_ma != 0 || cur_t != 0 {
+                let _ = cv_set(env, "pps_unlock_55w", "0");
+                let _ = cv_set(env, "pps_ibat_target_ma", "0");
+                if self.pps_unlock_on || cur_u {
+                    log_line("PPS_UNLOCK_55W off");
+                }
+                self.pps_unlock_on = false;
+                self.pps_ibat_target_ma = 0;
+            }
+        } else {
+            self.pps_unlock_on = false;
+            self.pps_ibat_target_ma = 0;
+        }
         sync_bool_hook(
             env,
             "svooc_full_hook",
@@ -1037,15 +1095,26 @@ impl Controller {
             )
         });
         let (plc_on, plc_status) = plc_bypass_status(&self.env);
+        // Single-read per-tick sysfs snapshots shared by both decision parsing and 60s health logs.
+        let warm_stat_raw = read_trimmed(&self.env.cvchg_param_dir.join("warm_stat"));
+        let svooc_stat_raw = read_trimmed(&self.env.cvchg_param_dir.join("svooc_stat"));
+        let pps_unlock_stat_raw = read_trimmed(&self.env.cvchg_param_dir.join("pps_unlock_stat"));
+        let warm_stat = warm_stat_raw.as_deref().and_then(parse_warm_stat);
+        let svooc_stat = svooc_stat_raw.as_deref().and_then(parse_svooc_stat);
+        let pps_unlock_stat = pps_unlock_stat_raw
+            .as_deref()
+            .and_then(parse_pps_unlock_stat);
         let health = self.engine.needs_health_check(now).then(|| HealthSample {
             puc_stat: read_trimmed(&self.env.cvchg_param_dir.join("puc_stat")),
-            warm_stat_raw: read_trimmed(&self.env.cvchg_param_dir.join("warm_stat")),
+            warm_stat_raw,
             pdo_stat: read_trimmed(&self.env.cvchg_param_dir.join("pdo_stat")),
-            svooc_stat_raw: read_trimmed(&self.env.cvchg_param_dir.join("svooc_stat")),
+            svooc_stat_raw,
+            pps_unlock_stat_raw,
             ladder_mode: self.rec.ladder_mode,
             full_hook_on: self.rec.full_on,
             warm_hook_on: self.rec.warm_on,
             pdo_hook_on: self.rec.pdo_on,
+            pps_unlock_on: self.rec.pps_unlock_on,
             svooc_full_on: self.rec.svooc_full_on,
             svooc_warm_on: self.rec.svooc_warm_on,
             svooc_init_cap_ma: read_num_val(&self.env.cvchg_param_dir.join("svooc_init_cap_ma")),
@@ -1065,9 +1134,10 @@ impl Controller {
             cpa_power: cpa,
             adapter_imax: votes.adapter_imax,
             ufcs_base_max: votes.ufcs_base_max,
-            warm_stat: read_warm_stat(&self.env),
-            svooc_stat: read_svooc_stat(&self.env),
+            warm_stat,
+            svooc_stat,
             tfg_stat: read_tfg_stat(&self.env),
+            pps_unlock_stat,
             cvchg_loaded: cvchg_loaded(&self.env),
             plc_on,
             plc_status,

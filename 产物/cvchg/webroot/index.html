@@ -15,7 +15,7 @@
   </style>
   <script>try{var _t=localStorage.getItem("cvchg_theme");if(_t==="dark"||_t==="light")document.documentElement.setAttribute("data-theme",_t);}catch(e){}</script>
   <link rel="stylesheet" href="https://mui.kernelsu.org/internal/insets.css">
-  <link rel="stylesheet" href="style.css?v=109">
+  <link rel="stylesheet" href="style.css?v=110">
 </head>
 <body>
   <div class="busybar" id="busyBar" hidden><span></span></div>
@@ -312,6 +312,17 @@
               <div class="switch-desc" id="ppsDesc">控制 PPS 协议开关</div>
             </div>
             <button class="coui-switch-btn on" id="ppsSwitch" type="button" role="switch" aria-checked="true"><span class="coui-switch-thumb"></span></button>
+          </div>
+          <div class="list-sep" id="pps55wSep" hidden></div>
+          <div class="switch-row" id="pps55wRow" hidden>
+            <div class="switch-text">
+              <div class="switch-title-line">
+                <span class="switch-title">PPS 55W 运行期解锁</span>
+                <span class="mini-tag gray" id="pps55wPill">—</span>
+              </div>
+              <div class="switch-desc" id="pps55wDesc">免刷 DTBO 对齐原厂 55W 电芯过流红线（保留过流保护，3A 线自动守 33W；状态栏可能仍显示 33W）</div>
+            </div>
+            <button class="coui-switch-btn" id="pps55wSwitch" type="button" role="switch" aria-checked="false"><span class="coui-switch-thumb"></span></button>
           </div>
         </section>
 
@@ -901,6 +912,6 @@
   </div>
 
   <div class="coui-toast" id="toast" role="status" aria-live="polite" hidden></div>
-  <script src="app.js?v=103"></script>
+  <script src="app.js?v=104"></script>
 </body>
 </html>

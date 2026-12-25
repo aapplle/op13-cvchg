@@ -17,7 +17,7 @@ use crate::device::{PlatformCaps, ProtoDisableMode};
 pub const MODULE_VERSION: &str = "v2.4.3";
 /// Monotonic kernel module ABI version; must match `CVCHG_KO_ABI` in `src/cvchg.c`.
 /// Bumped whenever hooks/params change so soft-reboot/in-place upgrades hot-replace stale `cvchg.ko`.
-pub const EXPECTED_KO_ABI: i64 = 9;
+pub const EXPECTED_KO_ABI: i64 = 10;
 /// Hard 11V-bus current upper bound for UFCS(15) (`13700 mA`).
 pub const UFCS_CAP_MAX_LIMIT: i64 = 13700;
 /// Hard 11V-bus current upper bound for PPS(8) (`6000 mA`, decoupled from per-device profile defaults).
@@ -1329,6 +1329,8 @@ pub fn clear_kernel_hooks_opts(env: &SysEnv, keep_svooc_init: bool) {
         "svooc_init_cap_ma",
         "svooc_full_hook",
         "svooc_warm_hook",
+        "pps_unlock_55w",
+        "pps_ibat_target_ma",
     ] {
         if keep_svooc_init && *param == "svooc_init_cap_ma" {
             continue;

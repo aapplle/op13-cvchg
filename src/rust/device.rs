@@ -226,6 +226,11 @@ pub struct DevicePolicy {
     pub failsafe_recover: CellMv,
     pub ufcs_cap_max: BusMa,
     pub pps_cap_max: BusMa,
+    /// Sum of DT `virtual_cp` `oplus,input_curr_max_ma` referenced by `oplus,pps_charge/oplus,cp_ic`.
+    pub pps_cp_max_ma: Option<i64>,
+    /// True when this is a stock 33W PPS SKU (`pps_cap_max < 5000`) whose PPS charge-pump path
+    /// is DT-rated >= 5000 mA and whose pack is factory-rated >= 67W, allowing safe runtime 55W PPS unlock.
+    pub pps_55w_unlockable: bool,
     pub vooc_max_w: i64,
     pub over_high_temp: Temp01C,
     pub warm_target_temp: Temp01C,
@@ -319,6 +324,10 @@ impl DevicePolicy {
 
         let over_high = dt_cal.over_high_temp.unwrap_or(510);
         let warm_target = (over_high - 5).min(MAX_SAFE_TEMP_01C);
+        let pps_cp_max_ma = dt_cal.pps_cp_max_ma;
+        let pps_55w_unlockable = pps_cap_max < 5000
+            && pps_cp_max_ma.is_some_and(|cp| cp >= 5000)
+            && (vooc_max_w >= 67 || ufcs_cap_max >= 5000);
 
         let has_dt = dt_cal.has_any() || series_source == "dt";
         let has_sysfs =
@@ -352,6 +361,8 @@ impl DevicePolicy {
             failsafe_recover: CellMv(fs_rec),
             ufcs_cap_max: BusMa(ufcs_cap_max),
             pps_cap_max: BusMa(pps_cap_max),
+            pps_cp_max_ma,
+            pps_55w_unlockable,
             vooc_max_w,
             over_high_temp: Temp01C(over_high),
             warm_target_temp: Temp01C(warm_target),
@@ -361,6 +372,15 @@ impl DevicePolicy {
     /// Approximate stock UFCS rated power (W) from 11V-bus `ufcs_cap_max`.
     pub const fn ufcs_max_w(&self) -> i64 {
         (self.ufcs_cap_max.0 * 11 + 500) / 1000
+    }
+
+    /// Stock-aligned 55W PPS cell-side OCP target (`pps_ibat_over_third`, mA) for this topology:
+    /// 2S 1:1 direct charge -> 6400 mA (matching PJZ110); 1S 2:1 CP -> 11400 mA (matching PLC110/PLG110).
+    pub const fn pps_ibat_over_target_ma(&self) -> i64 {
+        match self.cell_series {
+            CellSeries::S1 => 11400,
+            CellSeries::S2 => 6400,
+        }
     }
 
     /// True when the device's stock private UFCS rating is meaningfully lower (>=10W) than its SVOOC rating.
@@ -658,6 +678,7 @@ pub struct DtChgCal {
     pub pps_third_nh_vbat: Option<i64>,
     pub ufcs_curr_max_ma: Option<i64>,
     pub pps_curr_max_ma: Option<i64>,
+    pub pps_cp_max_ma: Option<i64>,
     pub vooc_max_w: Option<i64>,
     pub over_high_temp: Option<i64>,
 }
@@ -669,6 +690,7 @@ impl DtChgCal {
             || self.pps_third_nh_vbat.is_some()
             || self.ufcs_curr_max_ma.is_some()
             || self.pps_curr_max_ma.is_some()
+            || self.pps_cp_max_ma.is_some()
             || self.vooc_max_w.is_some()
             || self.over_high_temp.is_some()
     }
@@ -795,6 +817,94 @@ fn parse_strategy_over_high_temp(p: &Path) -> Option<i64> {
     }
     let hi = *arr.last()? as i64;
     (480..=560).contains(&hi).then_some(hi)
+}
+
+fn collect_cp_input_max_by_phandle(
+    dir: &Path,
+    targets: &[u32],
+    max_depth: usize,
+    matched: &mut Vec<u32>,
+    sum_ma: &mut i64,
+) {
+    if !dt_node_enabled(dir) || matched.len() >= targets.len() {
+        return;
+    }
+    let ph = parse_fdt_u32_be(&dir.join("phandle"))
+        .or_else(|| parse_fdt_u32_be(&dir.join("linux,phandle")));
+    if let Some(ph) = ph {
+        if targets.contains(&ph) && !matched.contains(&ph) {
+            if let Some(vals) = parse_fdt_u32_be_vec(&dir.join("oplus,input_curr_max_ma")) {
+                let node_sum: i64 = vals
+                    .into_iter()
+                    .map(|v| v as i64)
+                    .filter(|&v| (500..=20_000).contains(&v))
+                    .sum();
+                if node_sum > 0 {
+                    *sum_ma = sum_ma.saturating_add(node_sum);
+                    matched.push(ph);
+                }
+            }
+        }
+    }
+    if max_depth == 0 || matched.len() >= targets.len() {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if entry.file_type().is_ok_and(|t| t.is_dir()) {
+            collect_cp_input_max_by_phandle(
+                &entry.path(),
+                targets,
+                max_depth - 1,
+                matched,
+                sum_ma,
+            );
+            if matched.len() >= targets.len() {
+                break;
+            }
+        }
+    }
+}
+
+/// Probe total DT `oplus,input_curr_max_ma` (mA) of the `virtual_cp` node(s) referenced by
+/// an enabled `oplus,pps_charge/oplus,cp_ic` phandle list.
+fn probe_pps_cp_max_ma(dt_root: &Path) -> Option<i64> {
+    let parse_cp_phandles = |p: &Path| -> Option<Vec<u32>> {
+        if !is_pps_dt_prop(p) {
+            return None;
+        }
+        let mut phs: Vec<u32> = parse_fdt_u32_be_vec(p)?
+            .into_iter()
+            .filter(|&v| v != 0 && v != u32::MAX)
+            .collect();
+        phs.sort_unstable();
+        phs.dedup();
+        (!phs.is_empty()).then_some(phs)
+    };
+    let mut phandles = None;
+    for rel in [
+        "soc/oplus,pps_charge/oplus,cp_ic",
+        "oplus,pps_charge/oplus,cp_ic",
+        "soc/oplus_chg/oplus,pps_charge/oplus,cp_ic",
+    ] {
+        let cand = dt_root.join(rel);
+        if cand.is_file() && dt_path_enabled(dt_root, &cand) {
+            if let Some(phs) = parse_cp_phandles(&cand) {
+                phandles = Some(phs);
+                break;
+            }
+        }
+    }
+    if phandles.is_none() {
+        phandles = find_dt_prop_matching(dt_root, "oplus,cp_ic", 5, &parse_cp_phandles);
+    }
+    let targets = phandles?;
+    let mut matched = Vec::with_capacity(targets.len());
+    let mut sum_ma = 0i64;
+    collect_cp_input_max_by_phandle(dt_root, &targets, 5, &mut matched, &mut sum_ma);
+    (1000..=30_000).contains(&sum_ma).then_some(sum_ma)
 }
 
 /// Probe DT stock charging voltage, current, rated SVOOC power & OVER_HIGH thresholds (enabled nodes only):
@@ -934,12 +1044,15 @@ pub fn probe_dt_chg_cal(env: &SysEnv) -> DtChgCal {
         );
     }
 
+    let pps_cp_max_ma = probe_pps_cp_max_ma(&env.dt_root);
+
     DtChgCal {
         ufcs_sw_vbat,
         pps_sw_vbat,
         pps_third_nh_vbat,
         ufcs_curr_max_ma,
         pps_curr_max_ma,
+        pps_cp_max_ma,
         vooc_max_w,
         over_high_temp,
     }
@@ -948,6 +1061,7 @@ pub fn probe_dt_chg_cal(env: &SysEnv) -> DtChgCal {
 fn parse_dt_chg_cal_cache(raw: &str) -> Option<DtChgCal> {
     let mut cal = DtChgCal::default();
     let mut seen_any_key = false;
+    let mut seen_pps_cp_key = false;
     for tok in raw.split_whitespace() {
         let Some((k, v)) = tok.split_once('=') else {
             continue;
@@ -986,6 +1100,13 @@ fn parse_dt_chg_cal_cache(raw: &str) -> Option<DtChgCal> {
                     cal.pps_curr_max_ma = Some(n);
                 }
             }
+            "pps_cp_ma" => {
+                seen_any_key = true;
+                seen_pps_cp_key = true;
+                if (1000..=30_000).contains(&n) {
+                    cal.pps_cp_max_ma = Some(n);
+                }
+            }
             "vooc_w" => {
                 seen_any_key = true;
                 if (15..=300).contains(&n) {
@@ -1001,7 +1122,7 @@ fn parse_dt_chg_cal_cache(raw: &str) -> Option<DtChgCal> {
             _ => {}
         }
     }
-    seen_any_key.then_some(cal)
+    (seen_any_key && seen_pps_cp_key).then_some(cal)
 }
 
 fn cached_dt_chg_cal(env: &SysEnv) -> DtChgCal {
@@ -1016,12 +1137,13 @@ fn cached_dt_chg_cal(env: &SysEnv) -> DtChgCal {
     }
     let cal = probe_dt_chg_cal(env);
     let line = format!(
-        "ufcs_sw={} pps_sw={} pps_nh={} ufcs_ma={} pps_ma={} vooc_w={} over_hi={}\n",
+        "ufcs_sw={} pps_sw={} pps_nh={} ufcs_ma={} pps_ma={} pps_cp_ma={} vooc_w={} over_hi={}\n",
         cal.ufcs_sw_vbat.unwrap_or(0),
         cal.pps_sw_vbat.unwrap_or(0),
         cal.pps_third_nh_vbat.unwrap_or(0),
         cal.ufcs_curr_max_ma.unwrap_or(0),
         cal.pps_curr_max_ma.unwrap_or(0),
+        cal.pps_cp_max_ma.unwrap_or(0),
         cal.vooc_max_w.unwrap_or(0),
         cal.over_high_temp.unwrap_or(0)
     );
@@ -1608,6 +1730,13 @@ pub fn run_recon(env: &SysEnv) -> String {
     if let Some(ma) = dt_cal.pps_curr_max_ma {
         out.push_str(&format!("dt_pps_curr_max_ma={}\n", ma));
     }
+    if let Some(ma) = dt_cal.pps_cp_max_ma {
+        out.push_str(&format!("dt_pps_cp_max_ma={}\n", ma));
+    }
+    out.push_str(&format!(
+        "pps_55w_unlockable={}\n",
+        u8::from(dev.pps_55w_unlockable)
+    ));
     if let Some(w) = dt_cal.vooc_max_w {
         out.push_str(&format!("dt_vooc_max_w={}\n", w));
     }
@@ -1692,6 +1821,7 @@ pub fn run_recon(env: &SysEnv) -> String {
         "pdo_stat",
         "svooc_stat",
         "tfg_stat",
+        "pps_unlock_stat",
     ] {
         let v = read_trimmed(&env.cvchg_param_dir.join(p)).unwrap_or_else(|| "NA".into());
         out.push_str(&format!("{}={}\n", p, v));
@@ -1753,6 +1883,7 @@ pub(crate) fn test_fixture_policy(model: &str, kmi_key: &str) -> Option<DevicePo
             (SocVendor::Qcom, 2u8, 4560, 4480, 15, 9100, 5000, 100, 510)
         }
         "PKR110" => (SocVendor::Qcom, 2, 4560, 4480, 15, 9100, 3000, 100, 510),
+        "PLF110" => (SocVendor::Mtk, 1, 4550, 4470, 15, 7300, 3000, 80, 510),
         "PLK110" | "RMX5010" => (SocVendor::Qcom, 2, 4560, 4480, 15, 10900, 5000, 120, 510),
         "PJD110" | "PHY110" => (SocVendor::Qcom, 2, 4470, 4450, 20, 3000, 3000, 100, 510),
         "PHZ110" => (SocVendor::Mtk, 2, 4470, 4450, 20, 3000, 3000, 100, 510),
@@ -1765,6 +1896,14 @@ pub(crate) fn test_fixture_policy(model: &str, kmi_key: &str) -> Option<DevicePo
         _ => return None,
     };
     let (soc, series, fv, pps_clamp, fs_delta, ufcs_cap, pps_cap, vooc_w, over_high) = spec;
+    let pps_cp_max_ma = match m.as_str() {
+        "PHZ110" => Some(3000),
+        "PLF110" | "PKX110" | "PKG110" | "PKB110" | "PLG110" | "PMS110" | "RMX6688" => Some(8000),
+        _ => Some(13700),
+    };
+    let pps_55w_unlockable = pps_cap < 5000
+        && pps_cp_max_ma.is_some_and(|cp| cp >= 5000)
+        && (vooc_w >= 67 || ufcs_cap >= 5000);
     let sp = fv;
     let pps_sp = (sp - 10).max(4300);
     let warn = (sp - 60).max(4200);
@@ -1791,6 +1930,8 @@ pub(crate) fn test_fixture_policy(model: &str, kmi_key: &str) -> Option<DevicePo
         failsafe_recover: CellMv(4200.min(warn)),
         ufcs_cap_max: BusMa(ufcs_cap),
         pps_cap_max: BusMa(pps_cap),
+        pps_cp_max_ma,
+        pps_55w_unlockable,
         vooc_max_w: vooc_w,
         over_high_temp: Temp01C(over_high),
         warm_target_temp: Temp01C(warm_target),
