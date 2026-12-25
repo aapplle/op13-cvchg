@@ -1378,7 +1378,7 @@ fn test_device_topology_fv_calibration_and_platform_gate() {
 
     let conf_1s = render_default_conf_for_policy(&d_1s);
     assert!(conf_1s.contains("SETPOINT=4480\n"));
-    assert!(conf_1s.contains("FAILSAFE=4495\n"));
+    assert!(conf_1s.contains("FAILSAFE=4500\n"));
 
     // Explicit conf override forces 2S
     let d_ov = DevicePolicy::resolve(&env, 2);
@@ -2348,7 +2348,7 @@ fn test_phase1b_seven_virtual_device_simulation_matrix() {
         assert!(rendered.contains("LADDER_HOOK_ENABLE=1\n"));
         assert!(rendered.contains("SETPOINT=4470\n"));
         assert!(rendered.contains("PPS_CAP_MAX=3000\n"));
-        assert!(rendered.contains("FAILSAFE=4485\n"));
+        assert!(rendered.contains("FAILSAFE=4490\n"));
 
         let (cfg, _) = load_config_and_policy(&env);
         assert_eq!(cfg.setpoint, 4470);
@@ -2579,7 +2579,7 @@ fn test_phase1b_seven_virtual_device_simulation_matrix() {
         assert_eq!(pol.pps_no_ladder_clamp, CellMv(4460));
         assert_eq!(cfg.setpoint, 4480);
         assert_eq!(cfg.fv_target, 4480);
-        assert_eq!(cfg.failsafe, 4495);
+        assert_eq!(cfg.failsafe, 4500);
         assert!(pol.is_valid_voltage_hierarchy());
         assert_eq!(check_conf_file(&env).0, 0);
 
@@ -9076,6 +9076,184 @@ fn test_ko_abi9_canary_recon_and_stat_compat() {
     fs::write(env.cvchg_param_dir.join("svooc_canary"), "1\n").unwrap();
     let recon_canary = run_recon(&env);
     assert!(recon_canary.contains("svooc_canary=1\n"), "{}", recon_canary);
+
+    let _ = fs::remove_dir_all(base);
+}
+
+#[test]
+fn test_audit_fixes_stale_ko_ladder_fallback_dt_neg_cache_svooc_canary_and_fs_piecewise() {
+    use crate::control::thresholds::SvoocStat;
+    use crate::control::{StartupObs, TickObs};
+    use crate::service::sync_svooc_init_cap_for;
+    use crate::sys::read_trimmed;
+
+    // 1. Piecewise FAILSAFE parity: fv <= 4540 => sp + 20; fv >= 4550 => sp + 15
+    let (base, env) = make_temp_env("audit_fixes_all5");
+    for &(fv_sw, want_fv, want_fs) in &[
+        (4470u32, 4470i64, 4490i64),
+        (4485, 4485, 4505),
+        (4500, 4500, 4520),
+        (4520, 4520, 4540),
+        (4540, 4540, 4560),
+        (4550, 4550, 4565),
+        (4560, 4560, 4575),
+        (4600, 4560, 4575),
+    ] {
+        configure_mock_hw(
+            &env,
+            MockHwSpec {
+                ufcs_sw_vbat: fv_sw,
+                ..OP13_HW
+            },
+        );
+        let pol = DevicePolicy::resolve(&env, 0);
+        assert_eq!(pol.fv_default, CellMv(want_fv), "fv_sw={}", fv_sw);
+        assert_eq!(pol.failsafe, CellMv(want_fs), "fv_sw={}", fv_sw);
+        assert!(pol.is_valid_voltage_hierarchy());
+    }
+
+    // 2. cached_dt_chg_cal writes negative cache when dt_root exists but contains no charging props
+    clear_mock_dt_and_caches(&env);
+    assert!(!env.dt_chg_fv_cache_file().exists());
+    let _ = DevicePolicy::resolve(&env, 0);
+    assert!(
+        env.dt_chg_fv_cache_file().is_file(),
+        "empty existing dt_root must write negative cache to avoid repeated walks"
+    );
+    let neg_txt = fs::read_to_string(env.dt_chg_fv_cache_file()).unwrap();
+    assert!(neg_txt.contains("ufcs_sw=0") && neg_txt.contains("over_hi=0"), "{}", neg_txt);
+    // Subsequent resolve hits negative cache instead of re-walking DT
+    write_fdt_u32_arr(
+        &env.dt_root
+            .join("soc/oplus,ufcs_charge/oplus,ufcs_full_normal_sw_vbat"),
+        &[4560],
+    );
+    let pol_cached_neg = DevicePolicy::resolve(&env, 0);
+    assert_eq!(pol_cached_neg.fv_default, CellMv(4560)); // from battery_log fallback, NOT DT
+    let recon_dt = run_recon(&env); // run_recon probes fresh DT directly
+    assert!(recon_dt.contains("dt_ufcs_sw_vbat=4560\n"), "{}", recon_dt);
+
+    // 3. Stale v2.4.2 ko (ko_abi=7): UFCS PR AllRows(2) immediately latches fallback LastRow(1)
+    configure_mock_hw(&env, OP13_HW);
+    fs::write(
+        env.dt_root.join("soc/oplus,ufcs_charge/oplus,support_pr"),
+        b"",
+    )
+    .unwrap();
+    let _ = fs::remove_file(env.ufcs_pr_cache_file());
+    fs::write(env.cvchg_param_dir.join("ko_abi"), "7\n").unwrap();
+    fs::write(env.cvchg_param_dir.join("ladder_hook"), "0\n").unwrap();
+    fs::write(env.cvchg_param_dir.join("ladder_vbat"), "4570\n").unwrap();
+    fs::write(
+        env.cvchg_param_dir.join("puc_stat"),
+        "10 2 1 0 1 888 0 0\n",
+    )
+    .unwrap();
+    let mut ctl_stale = Controller::new(env.clone());
+    ctl_stale.disarm_cleanup_for_test();
+    let (hw0, _) = ctl_stale.engine.init_session(&StartupObs {
+        now_ms: 1000,
+        dry_run: false,
+        cvchg_loaded: true,
+        init_temp: Some(300),
+        ht_hold_exists: false,
+        plc_on: false,
+        plc_status: "0".to_string(),
+        warm_stat: None,
+        svooc_stat: None,
+    });
+    ctl_stale.apply_tick_output(crate::control::TickOutput {
+        hw: hw0,
+        events: Vec::new(),
+        sleep_ms: 0,
+        exit_code: None,
+    });
+    let out_pr = ctl_stale.engine.step_tick(&TickObs {
+        now_ms: 2000,
+        usb_online: Some(true),
+        adapter_power: 100_000,
+        cpa_power: 100_000,
+        cvchg_loaded: true,
+        batt: Some(BatteryLog {
+            charge_type: 15,
+            wired_online: 1,
+            wired_vbus_mv: 9200,
+            ui_soc: 45,
+            vbat_mv: 4200,
+            ibat_ma: 5000,
+            batt_temp: 300,
+            ..Default::default()
+        }),
+        ..TickObs::default()
+    });
+    assert_eq!(out_pr.hw.hooks.ladder, LadderMode::AllRows);
+    ctl_stale.apply_tick_output(out_pr);
+    assert_eq!(
+        read_trimmed(&env.cvchg_param_dir.join("ladder_hook")).as_deref(),
+        Some("1"),
+        "stale KO_ABI=7 must fall back to ladder_hook=1 instead of writing 2"
+    );
+
+    // 4. svooc_canary=1 short-circuits sync_svooc_init_cap_for & HwReconciler SVOOC writes cleanly
+    configure_mock_hw(&env, PKG110_HW);
+    write_fdt_u32_arr(
+        &env.dt_root.join("soc/oplus,vooc/oplus,voocphy_support"),
+        &[3],
+    );
+    let _ = fs::remove_file(env.voocphy_support_cache_file());
+    fs::write(env.cvchg_param_dir.join("svooc_canary"), "1\n").unwrap();
+    fs::write(env.cvchg_param_dir.join("svooc_init_cap_ma"), "0\n").unwrap();
+    fs::write(env.cvchg_param_dir.join("svooc_ibus_ma"), "0\n").unwrap();
+    let (cfg_sv, pol_sv) = load_config_and_policy(&env);
+    assert!(sync_svooc_init_cap_for(&env, &cfg_sv, &pol_sv));
+    assert_eq!(
+        read_trimmed(&env.cvchg_param_dir.join("svooc_init_cap_ma")).as_deref(),
+        Some("0"),
+        "svooc_canary=1 must prevent sync_svooc_init_cap_for from writing non-zero cap"
+    );
+    let mut ctl_sv = Controller::new(env.clone());
+    ctl_sv.disarm_cleanup_for_test();
+    let sv_ok = Some(SvoocStat {
+        curr_ok: true,
+        full_ok: true,
+        warm_ok: true,
+        ap_seen: 12,
+        warm_cap: true,
+        warm_act: true,
+        warm_orig: Temp01C(440),
+        warm_tgt: Temp01C(495),
+        warm_hi: Temp01C(500),
+        txbuff_ok: true,
+        ..Default::default()
+    });
+    let out_sv = ctl_sv.engine.step_tick(&TickObs {
+        now_ms: 1000,
+        usb_online: Some(true),
+        adapter_power: 80_000,
+        cpa_power: 80_000,
+        cvchg_loaded: true,
+        svooc_stat: sv_ok,
+        batt: Some(BatteryLog {
+            charge_type: 14,
+            wired_online: 1,
+            wired_vbus_mv: 9200,
+            ui_soc: 45,
+            vbat_mv: 4200,
+            ibat_ma: 8000,
+            batt_temp: 330,
+            ..Default::default()
+        }),
+        ..TickObs::default()
+    });
+    ctl_sv.apply_tick_output(out_sv);
+    assert_eq!(
+        read_trimmed(&env.cvchg_param_dir.join("svooc_init_cap_ma")).as_deref(),
+        Some("0")
+    );
+    assert_eq!(
+        read_trimmed(&env.cvchg_param_dir.join("svooc_ibus_ma")).as_deref(),
+        Some("0")
+    );
 
     let _ = fs::remove_dir_all(base);
 }

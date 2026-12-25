@@ -1288,7 +1288,7 @@
     if ($("ladderSwitch")) $("ladderSwitch").disabled = !ctx.hookLoaded;
     if ($("fullHookSwitch")) $("fullHookSwitch").disabled = !ctx.hookLoaded;
     if ($("ladderResetBtn")) $("ladderResetBtn").disabled = !ctx.hookLoaded;
-    updateHookNodePill("ladderNodePill", cfgLadderOn, d.LADDER_HOOK === "1", ctx.hookLoaded, ctx.isHt);
+    updateHookNodePill("ladderNodePill", cfgLadderOn, d.LADDER_HOOK === "1" || d.LADDER_HOOK === "2", ctx.hookLoaded, ctx.isHt);
     updateHookNodePill("fullHookNodePill", cfgFullOn, d.FULL_HOOK === "1" || d.SVOOC_FULL_HOOK === "1", ctx.hookLoaded, ctx.isHt);
     updateWarmNodePill("warmNodePill", d, ctx.isHt);
     setText("ladderResetHint", ladderStateText(d, false));
@@ -1363,6 +1363,8 @@
         uMain = "阶梯已停写 (需重置)";
       } else if (svIbus >= 300) {
         uMain = "SVOOC 接管 " + svIbus + "mA";
+      } else if (d.LADDER_HOOK === "2") {
+        uMain = "全表生效中 (UFCS PR)";
       } else if (d.LADDER_HOOK === "1") {
         uMain = "生效中 (UFCS/PPS)";
       } else if (d.CTL_PHASE === "adsp_assist") {

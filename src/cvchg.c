@@ -2785,7 +2785,7 @@ static void svooc_restore_state_locked(void)
 			if (kaddr_valid(a) && !(a & 3) && puc_rd_u32((const void *)a) == written)
 				WRITE_ONCE(*(u32 *)a, g_sv_stock_max);
 		}
-		if (g_sv_off_ap > 0 && g_sv_stock_ap > 0 && g_sv_stock_ap <= 127 && written > 0) {
+		if (g_sv_off_ap > 0 && g_sv_stock_ap > 0 && g_sv_stock_ap <= 250 && written > 0) {
 			unsigned long a = chip + (unsigned long)g_sv_off_ap;
 
 			if (kaddr_valid(a) && !(a & 3) && puc_rd_u32((const void *)a) == written)
@@ -3517,7 +3517,7 @@ static int svooc_curr_pre(struct kprobe *kp, struct pt_regs *regs)
 	if (chip != g_sv_chip) {
 		g_sv_chip = chip;
 		g_sv_stock_max = (cur_max > 0 && cur_max <= 127) ? cur_max : 0;
-		g_sv_stock_ap  = (cur_ap > 0 && cur_ap <= 127) ? cur_ap : 0;
+		g_sv_stock_ap  = (cur_ap > 0 && cur_ap <= 250) ? cur_ap : 0;
 		g_sv_written_max = 0;
 		g_sv_cp_fault_cap = 0;
 		g_sv_stock_pcc_en = 0;
@@ -3527,7 +3527,7 @@ static int svooc_curr_pre(struct kprobe *kp, struct pt_regs *regs)
 			if (g_sv_stock_max == 0 || cur_max < g_sv_stock_max)
 				g_sv_stock_max = cur_max;
 		}
-		if (cur_ap > 0 && cur_ap <= 127 && cur_ap != g_sv_written_max)
+		if (cur_ap > 0 && cur_ap <= 250 && cur_ap != g_sv_written_max)
 			g_sv_stock_ap = cur_ap;
 	}
 

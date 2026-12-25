@@ -359,7 +359,13 @@ struct HwReconciler {
     shell_inject: ShellInjectTracker,
     ladder_mv_last: i64,
     ladder_fail_logged: bool,
+    ladder_mode2_unsupported: bool,
     ladder_pr_fallback_logged: bool,
+    svooc_canary_logged: bool,
+}
+
+fn svooc_canary_tripped(env: &SysEnv) -> bool {
+    read_num_val(&env.cvchg_param_dir.join("svooc_canary")) != 0
 }
 
 impl HwReconciler {
@@ -421,6 +427,22 @@ impl HwReconciler {
         if lh_path.exists() {
             let cur_lh = LadderMode::from_kernel_str(&read_trimmed(&lh_path).unwrap_or_default());
             if h.ladder.is_active() {
+                if !self.ladder_mode2_unsupported
+                    && h.ladder == LadderMode::AllRows
+                    && crate::sys::loaded_ko_abi(env).is_some_and(|abi| abi < 8)
+                {
+                    self.ladder_mode2_unsupported = true;
+                    if !self.ladder_pr_fallback_logged {
+                        self.ladder_pr_fallback_logged = true;
+                        log_line("LADDER_HOOK mode=2 unsupported by stale ko ABI -> fallback mode=1");
+                    }
+                }
+                let want_ladder =
+                    if h.ladder == LadderMode::AllRows && self.ladder_mode2_unsupported {
+                        LadderMode::LastRow
+                    } else {
+                        h.ladder
+                    };
                 if h.ladder_mv != self.ladder_mv_last
                     && cv_set(env, "ladder_vbat", &h.ladder_mv.to_string())
                 {
@@ -429,14 +451,39 @@ impl HwReconciler {
                         log_line(&format!("LADDER_MV={} hot-applied", h.ladder_mv));
                     }
                 }
-                if self.ladder_mode != h.ladder || cur_lh != h.ladder {
+                if self.ladder_mode != want_ladder || cur_lh != want_ladder {
                     let vbat_ok = cv_set(env, "ladder_vbat", &h.ladder_mv.to_string());
-                    let applied = if vbat_ok && cv_set(env, "ladder_hook", h.ladder.as_param()) {
-                        Some(h.ladder)
+                    let applied = if vbat_ok && cv_set(env, "ladder_hook", want_ladder.as_param()) {
+                        if want_ladder == LadderMode::AllRows && !env.dry_run {
+                            // Legacy v2.4.2 ko clamps any non-zero write to 1 while still returning 0:
+                            // verify actual readback so stale ko never causes per-tick rewrite spam.
+                            let rb = LadderMode::from_kernel_str(
+                                &read_trimmed(&lh_path).unwrap_or_default(),
+                            );
+                            if rb == LadderMode::AllRows {
+                                Some(LadderMode::AllRows)
+                            } else {
+                                self.ladder_mode2_unsupported = true;
+                                if !self.ladder_pr_fallback_logged {
+                                    self.ladder_pr_fallback_logged = true;
+                                    log_line("LADDER_HOOK mode=2 unsupported by ko -> fallback mode=1");
+                                }
+                                if rb == LadderMode::LastRow
+                                    || cv_set(env, "ladder_hook", LadderMode::LastRow.as_param())
+                                {
+                                    Some(LadderMode::LastRow)
+                                } else {
+                                    None
+                                }
+                            }
+                        } else {
+                            Some(want_ladder)
+                        }
                     } else if vbat_ok
-                        && h.ladder == LadderMode::AllRows
+                        && want_ladder == LadderMode::AllRows
                         && cv_set(env, "ladder_hook", LadderMode::LastRow.as_param())
                     {
+                        self.ladder_mode2_unsupported = true;
                         if !self.ladder_pr_fallback_logged {
                             self.ladder_pr_fallback_logged = true;
                             log_line("LADDER_HOOK mode=2 unsupported by ko -> fallback mode=1");
@@ -501,14 +548,22 @@ impl HwReconciler {
 
         let sv_init_path = env.cvchg_param_dir.join("svooc_init_cap_ma");
         if sv_init_path.exists() {
-            let cur_init = read_num_val(&sv_init_path);
-            if cur_init == h.svooc_init_cap_ma {
-                self.svooc_init_cap_ma = h.svooc_init_cap_ma;
-            } else if (!env.dry_run || h.svooc_init_cap_ma != self.svooc_init_cap_ma)
-                && cv_set(env, "svooc_init_cap_ma", &h.svooc_init_cap_ma.to_string())
-            {
-                self.svooc_init_cap_ma = h.svooc_init_cap_ma;
-                log_line(&format!("SVOOC_INIT_CAP {}", h.svooc_init_cap_ma));
+            if h.svooc_init_cap_ma > 0 && svooc_canary_tripped(env) {
+                if !self.svooc_canary_logged {
+                    self.svooc_canary_logged = true;
+                    log_line("SVOOC_CANARY_TRIPPED -> skipping svooc kernel writes");
+                }
+                self.svooc_init_cap_ma = 0;
+            } else {
+                let cur_init = read_num_val(&sv_init_path);
+                if cur_init == h.svooc_init_cap_ma {
+                    self.svooc_init_cap_ma = h.svooc_init_cap_ma;
+                } else if (!env.dry_run || h.svooc_init_cap_ma != self.svooc_init_cap_ma)
+                    && cv_set(env, "svooc_init_cap_ma", &h.svooc_init_cap_ma.to_string())
+                {
+                    self.svooc_init_cap_ma = h.svooc_init_cap_ma;
+                    log_line(&format!("SVOOC_INIT_CAP {}", h.svooc_init_cap_ma));
+                }
             }
         } else {
             self.svooc_init_cap_ma = 0;
@@ -681,10 +736,16 @@ impl HwReconciler {
                 {
                     self.last_force_check_ms = now_t;
                     let curr_ok = match act {
-                        CurrentActuator::KernelParam(param) => kernel_param_integrity_ok(
-                            self.last_hw_ma,
-                            read_trimmed(&env.cvchg_param_dir.join(param)).as_deref(),
-                        ),
+                        CurrentActuator::KernelParam(param) => {
+                            if proto == FastProto::Svooc && svooc_canary_tripped(env) {
+                                true
+                            } else {
+                                kernel_param_integrity_ok(
+                                    self.last_hw_ma,
+                                    read_trimmed(&env.cvchg_param_dir.join(param)).as_deref(),
+                                )
+                            }
+                        }
                         CurrentActuator::Votable(node) => vot_force_active_is_on(env, node),
                     };
                     if !curr_ok
@@ -742,7 +803,13 @@ impl HwReconciler {
                 // Write quantized bus current via protocol's declared `CurrentActuator`
                 match act {
                     CurrentActuator::KernelParam(param) => {
-                        if bus_ma < proto.min_active_bus_ma() {
+                        if proto == FastProto::Svooc && svooc_canary_tripped(env) {
+                            if !self.svooc_canary_logged {
+                                self.svooc_canary_logged = true;
+                                log_line("SVOOC_CANARY_TRIPPED -> skipping svooc kernel writes");
+                            }
+                            self.last_hw_ma = -1;
+                        } else if bus_ma < proto.min_active_bus_ma() {
                             let _ = cv_set(env, param, "0");
                             self.last_hw_ma = -1;
                         } else if force_write || bus_ma != self.last_hw_ma {

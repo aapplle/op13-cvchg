@@ -286,7 +286,8 @@ impl DevicePolicy {
         let stop = (sp - 30).max(warn + 1);
         let vmax = (sp + 5).min(4585);
         let hred = (sp + 10).min(4595);
-        let fs = (sp + 15).min(4600);
+        let fs_delta = if sp <= 4540 { 20 } else { 15 };
+        let fs = (sp + fs_delta).min(4600);
         let fs_rec = 4200.min(warn);
 
         let hw_ufcs = read_ufcs_hw_max_ma(env);
@@ -1010,20 +1011,21 @@ fn cached_dt_chg_cal(env: &SysEnv) -> DtChgCal {
             return cal;
         }
     }
-    let cal = probe_dt_chg_cal(env);
-    if cal.has_any() {
-        let line = format!(
-            "ufcs_sw={} pps_sw={} pps_nh={} ufcs_ma={} pps_ma={} vooc_w={} over_hi={}\n",
-            cal.ufcs_sw_vbat.unwrap_or(0),
-            cal.pps_sw_vbat.unwrap_or(0),
-            cal.pps_third_nh_vbat.unwrap_or(0),
-            cal.ufcs_curr_max_ma.unwrap_or(0),
-            cal.pps_curr_max_ma.unwrap_or(0),
-            cal.vooc_max_w.unwrap_or(0),
-            cal.over_high_temp.unwrap_or(0)
-        );
-        let _ = write_atomic(&cache, &line, 0o644, false);
+    if !env.dt_root.is_dir() {
+        return DtChgCal::default();
     }
+    let cal = probe_dt_chg_cal(env);
+    let line = format!(
+        "ufcs_sw={} pps_sw={} pps_nh={} ufcs_ma={} pps_ma={} vooc_w={} over_hi={}\n",
+        cal.ufcs_sw_vbat.unwrap_or(0),
+        cal.pps_sw_vbat.unwrap_or(0),
+        cal.pps_third_nh_vbat.unwrap_or(0),
+        cal.ufcs_curr_max_ma.unwrap_or(0),
+        cal.pps_curr_max_ma.unwrap_or(0),
+        cal.vooc_max_w.unwrap_or(0),
+        cal.over_high_temp.unwrap_or(0)
+    );
+    let _ = write_atomic(&cache, &line, 0o644, false);
     cal
 }
 

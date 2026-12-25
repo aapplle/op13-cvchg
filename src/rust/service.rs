@@ -764,6 +764,9 @@ pub(crate) fn sync_svooc_init_cap_for(env: &SysEnv, cfg: &Config, policy: &Devic
     if !p.exists() {
         return true;
     }
+    if crate::sys::read_num_val(&env.cvchg_param_dir.join("svooc_canary")) != 0 {
+        return true;
+    }
     let caps = PlatformCaps::probe(env);
     let target_ma = crate::power::desired_svooc_init_cap_ma(
         cfg.svooc_cv_enable,
