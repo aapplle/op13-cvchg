@@ -12,7 +12,7 @@ use crate::power::cap_from_power;
 use crate::sys::{
     cvchg_loaded, find_cmd, find_shell_back_tz, get_device_model, parse_i64_strict,
     read_battery_log, read_device_power_w, read_full, read_trimmed, read_ufcs_hw_max_ma,
-    write_atomic, SysEnv, SVOOC_CAP_MAX_LIMIT, VOT_NODES,
+    write_atomic, SysEnv, SVOOC_CAP_MAX_LIMIT, UFCS_CAP_MAX_LIMIT, VOT_NODES,
 };
 use crate::units::{BusMa, CellMv, CellSeries, Temp01C};
 
@@ -508,12 +508,23 @@ impl DevicePolicy {
             return pol;
         }
 
-        // Unknown device: conservative fallback (factory FV clamped to 4350..4560, or 4450 mV if absent;
-        // UFCS default cap conservative 9100 mA unless runtime UFCS_CURR:MAX_VOTER specifies a tighter ceiling).
-        let fv = factory_fv_mv.map(|v| v.clamp(4350, 4560)).unwrap_or(4450);
+        // Unknown device: auto-calibrate from factory FV + DT charging nodes when available,
+        // falling back to conservative guardrails (never blindly assumes 4560 mV).
+        let dt_cal = cached_dt_chg_cal(env);
+        let dt_fv_mv = dt_cal
+            .ufcs_sw_vbat
+            .or(dt_cal.pps_sw_vbat)
+            .map(|sw| (sw - 10).clamp(4350, 4560));
+        let fv = factory_fv_mv
+            .map(|v| v.clamp(4350, 4560))
+            .or(dt_fv_mv)
+            .unwrap_or(4450);
         let sp = fv;
         let pps_sp = (sp - 10).max(4300);
-        let pps_clamp = (fv - 20).clamp(4300, 4480).min(pps_sp);
+        let pps_clamp = match dt_cal.pps_sw_vbat {
+            Some(psw) => (psw - 20).clamp(4350, 4550).min(pps_sp),
+            None => (fv - 20).clamp(4300, 4480).min(pps_sp),
+        };
         let warn = (sp - 60).max(4200);
         let stop = (sp - 30).max(warn + 1);
         let vmax = (sp + 5).min(4585);
@@ -523,10 +534,17 @@ impl DevicePolicy {
         let hw_ufcs = read_ufcs_hw_max_ma(env);
         let ufcs_cap_max = if (1500..=11_500).contains(&hw_ufcs) {
             hw_ufcs
+        } else if let Some(dt_ma) = dt_cal.ufcs_curr_max_ma {
+            dt_ma.clamp(1500, UFCS_CAP_MAX_LIMIT)
         } else {
             9100
         };
         let vooc_max_w = read_device_power_w(env).max(0);
+        let profile_label = if dt_cal.has_any() {
+            "auto (dt-calibrated)".to_string()
+        } else {
+            "auto".to_string()
+        };
 
         Self {
             model,
@@ -536,7 +554,7 @@ impl DevicePolicy {
             kmi_key,
             #[cfg(test)]
             profile: None,
-            profile_label: "auto".to_string(),
+            profile_label,
             factory_fv: factory_fv_mv.map(CellMv),
             fv_default: CellMv(fv),
             setpoint: CellMv(sp),
@@ -641,12 +659,43 @@ fn parse_fdt_u32_be(path: &Path) -> Option<u32> {
     }
 }
 
+/// Returns `false` when a Device Tree node explicitly declares `status` other than
+/// `""`, `"okay"`, or `"ok"` (e.g. `"disabled"`). Missing/unreadable `status` defaults to enabled.
+pub(crate) fn dt_node_enabled(dir: &Path) -> bool {
+    let st_path = dir.join("status");
+    let Ok(bytes) = fs::read(&st_path) else {
+        return true;
+    };
+    let s = String::from_utf8_lossy(&bytes);
+    let trimmed = s.trim_matches(|c: char| matches!(c, '\0' | '\r' | '\n' | ' ' | '\t'));
+    matches!(trimmed, "" | "okay" | "ok")
+}
+
+/// Checks `dt_node_enabled` on the property's parent node and every ancestor up to `dt_root`,
+/// so fast-path direct DT lookups also honor disabled overlay subtrees.
+fn dt_path_enabled(dt_root: &Path, prop_path: &Path) -> bool {
+    let mut cur = prop_path.parent();
+    while let Some(dir) = cur {
+        if !dt_node_enabled(dir) {
+            return false;
+        }
+        if dir == dt_root || !dir.starts_with(dt_root) {
+            break;
+        }
+        cur = dir.parent();
+    }
+    true
+}
+
 fn find_dt_prop_matching<T, F: Fn(&Path) -> Option<T>>(
     dir: &Path,
     target_name: &str,
     max_depth: usize,
     parse: &F,
 ) -> Option<T> {
+    if !dt_node_enabled(dir) {
+        return None;
+    }
     let direct = dir.join(target_name);
     if direct.is_file() {
         if let Some(v) = parse(&direct) {
@@ -682,8 +731,11 @@ pub fn probe_voocphy_support_from_dt(env: &SysEnv) -> Option<u32> {
         "soc/oplus,vooc/oplus,voocphy_support",
         "oplus,vooc/oplus,voocphy_support",
     ] {
-        if let Some(v) = parse_mode(&env.dt_root.join(rel)) {
-            return Some(v);
+        let cand = env.dt_root.join(rel);
+        if cand.is_file() && dt_path_enabled(&env.dt_root, &cand) {
+            if let Some(v) = parse_mode(&cand) {
+                return Some(v);
+            }
         }
     }
     if env.dt_root.is_dir() {
@@ -730,14 +782,15 @@ pub fn detect_ap_voocphy(env: &SysEnv) -> bool {
 }
 
 /// Probe DT `oplus,ufcs_charge/oplus,support_pr` boolean property (OPLUS UFCS Power-Ready engine).
-/// Fail-closed: only matches an `oplus,support_pr` file directly inside a `*ufcs*` DT node.
+/// Fail-closed: only matches an `oplus,support_pr` file directly inside an enabled `*ufcs*` DT node.
 pub fn probe_ufcs_pr_from_dt(env: &SysEnv) -> bool {
     for rel in [
         "soc/oplus,ufcs_charge/oplus,support_pr",
         "oplus,ufcs_charge/oplus,support_pr",
         "soc/oplus_chg/oplus,ufcs_charge/oplus,support_pr",
     ] {
-        if env.dt_root.join(rel).is_file() {
+        let cand = env.dt_root.join(rel);
+        if cand.is_file() && dt_path_enabled(&env.dt_root, &cand) {
             return true;
         }
     }
@@ -771,31 +824,235 @@ pub fn detect_ufcs_pr(env: &SysEnv) -> bool {
     present
 }
 
-/// Probe authoritative 1S/2S cell series count from Device Tree `oplus,batt_num` (big-endian u32),
-/// cached in `logs/.batt_num` so hot WebUI polls do 0 directory walks.
+/// Probe authoritative 1S/2S cell series count from Device Tree `oplus,batt_num` (primary)
+/// or `qcom,vbatt_num` (fallback), ignoring disabled DT nodes. Cached in `logs/.batt_num`.
 pub fn probe_cell_series_from_dt(env: &SysEnv) -> Option<(u8, PathBuf)> {
-    let fast_candidates = [
+    let parse_series = |p: &Path| {
+        parse_fdt_u32_be(p)
+            .filter(|&v| v == 1 || v == 2)
+            .map(|v| (v as u8, p.to_path_buf()))
+    };
+    for rel in [
         "soc/qcom,pmic_glink/qcom,battery_charger/oplus,batt_num",
         "soc/oplus_chg/oplus,batt_num",
         "oplus_chg/oplus,batt_num",
-    ];
-    for rel in &fast_candidates {
+    ] {
         let cand = env.dt_root.join(rel);
-        if let Some(v) = parse_fdt_u32_be(&cand) {
-            if v == 1 || v == 2 {
-                return Some((v as u8, cand));
+        if cand.is_file() && dt_path_enabled(&env.dt_root, &cand) {
+            if let Some(res) = parse_series(&cand) {
+                return Some(res);
             }
         }
     }
     if env.dt_root.is_dir() {
-        let parse_series = |p: &Path| {
-            parse_fdt_u32_be(p)
-                .filter(|&v| v == 1 || v == 2)
-                .map(|v| (v as u8, p.to_path_buf()))
-        };
-        return find_dt_prop_matching(&env.dt_root, "oplus,batt_num", 5, &parse_series);
+        if let Some(res) = find_dt_prop_matching(&env.dt_root, "oplus,batt_num", 5, &parse_series) {
+            return Some(res);
+        }
+    }
+    for rel in [
+        "soc/qcom,pmic_glink/qcom,battery_charger/qcom,vbatt_num",
+        "soc/oplus_chg/qcom,vbatt_num",
+        "oplus_chg/qcom,vbatt_num",
+    ] {
+        let cand = env.dt_root.join(rel);
+        if cand.is_file() && dt_path_enabled(&env.dt_root, &cand) {
+            if let Some(res) = parse_series(&cand) {
+                return Some(res);
+            }
+        }
+    }
+    if env.dt_root.is_dir() {
+        return find_dt_prop_matching(&env.dt_root, "qcom,vbatt_num", 5, &parse_series);
     }
     None
+}
+
+/// Read-only DT charging calibration parameters used for zero-profile unlisted SKUs and `recon`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DtChgCal {
+    pub ufcs_sw_vbat: Option<i64>,
+    pub pps_sw_vbat: Option<i64>,
+    pub ufcs_curr_max_ma: Option<i64>,
+}
+
+impl DtChgCal {
+    pub const fn has_any(&self) -> bool {
+        self.ufcs_sw_vbat.is_some()
+            || self.pps_sw_vbat.is_some()
+            || self.ufcs_curr_max_ma.is_some()
+    }
+}
+
+fn probe_dt_u32_with_fastpaths(
+    env: &SysEnv,
+    fast_rels: &[&str],
+    prop_name: &str,
+    min_val: i64,
+    max_val: i64,
+    parent_filter: Option<fn(&Path) -> bool>,
+) -> Option<i64> {
+    let parse_in_range = |p: &Path| -> Option<i64> {
+        if let Some(f) = parent_filter {
+            if !f(p) {
+                return None;
+            }
+        }
+        let v = parse_fdt_u32_be(p)? as i64;
+        (min_val..=max_val).contains(&v).then_some(v)
+    };
+    for rel in fast_rels {
+        let cand = env.dt_root.join(rel);
+        if cand.is_file() && dt_path_enabled(&env.dt_root, &cand) {
+            if let Some(v) = parse_in_range(&cand) {
+                return Some(v);
+            }
+        }
+    }
+    if env.dt_root.is_dir() {
+        return find_dt_prop_matching(&env.dt_root, prop_name, 5, &parse_in_range);
+    }
+    None
+}
+
+fn is_ufcs_dt_prop(p: &Path) -> bool {
+    let parent = p
+        .parent()
+        .and_then(|d| d.file_name())
+        .and_then(|n| n.to_str())
+        .unwrap_or("");
+    if parent.contains("pps") {
+        return false;
+    }
+    if parent.contains("ufcs") {
+        return true;
+    }
+    let grand = p
+        .parent()
+        .and_then(|d| d.parent())
+        .and_then(|d| d.file_name())
+        .and_then(|n| n.to_str())
+        .unwrap_or("");
+    grand.contains("ufcs") && !grand.contains("pps")
+}
+
+/// Probe DT stock charging voltage / current thresholds (4-byte big-endian u32, enabled nodes only):
+/// - `oplus,ufcs_charge/oplus,ufcs_full_normal_sw_vbat` (`4200..=4650` mV)
+/// - `oplus,pps_charge/oplus,pps_full_normal_sw_vbat_third` (fallback `oplus,pps_full_normal_sw_vbat`, `4200..=4650` mV)
+/// - `oplus,ufcs_charge/oplus,curr_max_ma` (`2000..=15000` mA, scoped strictly to `*ufcs*` nodes)
+pub fn probe_dt_chg_cal(env: &SysEnv) -> DtChgCal {
+    if !env.dt_root.is_dir() {
+        return DtChgCal::default();
+    }
+    let ufcs_sw_vbat = probe_dt_u32_with_fastpaths(
+        env,
+        &[
+            "soc/oplus,ufcs_charge/oplus,ufcs_full_normal_sw_vbat",
+            "oplus,ufcs_charge/oplus,ufcs_full_normal_sw_vbat",
+            "soc/oplus_chg/oplus,ufcs_charge/oplus,ufcs_full_normal_sw_vbat",
+        ],
+        "oplus,ufcs_full_normal_sw_vbat",
+        4200,
+        4650,
+        None,
+    );
+    let pps_sw_vbat = probe_dt_u32_with_fastpaths(
+        env,
+        &[
+            "soc/oplus,pps_charge/oplus,pps_full_normal_sw_vbat_third",
+            "oplus,pps_charge/oplus,pps_full_normal_sw_vbat_third",
+            "soc/oplus_chg/oplus,pps_charge/oplus,pps_full_normal_sw_vbat_third",
+        ],
+        "oplus,pps_full_normal_sw_vbat_third",
+        4200,
+        4650,
+        None,
+    )
+    .or_else(|| {
+        probe_dt_u32_with_fastpaths(
+            env,
+            &[
+                "soc/oplus,pps_charge/oplus,pps_full_normal_sw_vbat",
+                "oplus,pps_charge/oplus,pps_full_normal_sw_vbat",
+                "soc/oplus_chg/oplus,pps_charge/oplus,pps_full_normal_sw_vbat",
+            ],
+            "oplus,pps_full_normal_sw_vbat",
+            4200,
+            4650,
+            None,
+        )
+    });
+    let ufcs_curr_max_ma = probe_dt_u32_with_fastpaths(
+        env,
+        &[
+            "soc/oplus,ufcs_charge/oplus,curr_max_ma",
+            "oplus,ufcs_charge/oplus,curr_max_ma",
+            "soc/oplus_chg/oplus,ufcs_charge/oplus,curr_max_ma",
+        ],
+        "oplus,curr_max_ma",
+        2000,
+        15_000,
+        Some(is_ufcs_dt_prop),
+    );
+    DtChgCal {
+        ufcs_sw_vbat,
+        pps_sw_vbat,
+        ufcs_curr_max_ma,
+    }
+}
+
+fn parse_dt_chg_cal_cache(raw: &str) -> Option<DtChgCal> {
+    let mut cal = DtChgCal::default();
+    let mut seen_any_key = false;
+    for tok in raw.split_whitespace() {
+        let Some((k, v)) = tok.split_once('=') else {
+            continue;
+        };
+        let Some(n) = parse_i64_strict(v) else {
+            continue;
+        };
+        match k {
+            "ufcs_sw" => {
+                seen_any_key = true;
+                if (4200..=4650).contains(&n) {
+                    cal.ufcs_sw_vbat = Some(n);
+                }
+            }
+            "pps_sw" => {
+                seen_any_key = true;
+                if (4200..=4650).contains(&n) {
+                    cal.pps_sw_vbat = Some(n);
+                }
+            }
+            "ufcs_ma" => {
+                seen_any_key = true;
+                if (2000..=15_000).contains(&n) {
+                    cal.ufcs_curr_max_ma = Some(n);
+                }
+            }
+            _ => {}
+        }
+    }
+    seen_any_key.then_some(cal)
+}
+
+fn cached_dt_chg_cal(env: &SysEnv) -> DtChgCal {
+    let cache = env.dt_chg_fv_cache_file();
+    if let Some(raw) = read_trimmed(&cache) {
+        if let Some(cal) = parse_dt_chg_cal_cache(&raw) {
+            return cal;
+        }
+    }
+    let cal = probe_dt_chg_cal(env);
+    if cal.has_any() {
+        let line = format!(
+            "ufcs_sw={} pps_sw={} ufcs_ma={}\n",
+            cal.ufcs_sw_vbat.unwrap_or(0),
+            cal.pps_sw_vbat.unwrap_or(0),
+            cal.ufcs_curr_max_ma.unwrap_or(0)
+        );
+        let _ = write_atomic(&cache, &line, 0o644, false);
+    }
+    cal
 }
 
 fn cached_dt_cell_series(env: &SysEnv) -> Option<u8> {
@@ -1358,6 +1615,22 @@ pub fn run_recon(env: &SysEnv) -> String {
         "pps_no_ladder_clamp_mv={}\n",
         dev.pps_no_ladder_clamp.0
     ));
+    let dt_cal = probe_dt_chg_cal(env);
+    out.push_str(&format!(
+        "dt_ufcs_sw_vbat={}\n",
+        dt_cal
+            .ufcs_sw_vbat
+            .map_or_else(|| "NA".to_string(), |v| v.to_string())
+    ));
+    out.push_str(&format!(
+        "dt_pps_sw_vbat={}\n",
+        dt_cal
+            .pps_sw_vbat
+            .map_or_else(|| "NA".to_string(), |v| v.to_string())
+    ));
+    if let Some(ma) = dt_cal.ufcs_curr_max_ma {
+        out.push_str(&format!("dt_ufcs_curr_max_ma={}\n", ma));
+    }
     out.push_str(&format!(
         "voocphy_support={}\n",
         probe_voocphy_support_from_dt(env)

@@ -648,6 +648,7 @@ static inline void puc_unlock(unsigned long flags)  { cv_irq_unlock(&puc_lockv, 
 static atomic_t puc_poisoned = ATOMIC_INIT(0);
 static atomic_t puc_skipped = ATOMIC_INIT(0);
 static atomic_t puc_skip_reason = ATOMIC_INIT(0);
+static atomic_t puc_orig_last_vbat = ATOMIC_INIT(0);
 static bool puc_skip_logged;
 
 static void puc_poison(const char *why)
@@ -883,6 +884,9 @@ static int puc_pre(struct kprobe *kp, struct pt_regs *regs)
 	if (!(row[3] & 1u))
 		return puc_skip(6, "last flag bit0 not set", num, row[3]);
 
+	if (!need_patch && (!has_saved || (int)row[1] != want))
+		atomic_set(&puc_orig_last_vbat, (int)row[1]);
+
 	if (READ_ONCE(ladder_probe) && (atomic_read(&puc_calls) % 50) == 0)
 		pr_info("cvchg: puc num=%u mode=%d last=[%u %u %u %u]\n",
 			num, mode, row[0], row[1], row[2], row[3]);
@@ -891,7 +895,7 @@ static int puc_pre(struct kprobe *kp, struct pt_regs *regs)
 	 * 支持已保存槽位 [orig, 4600] 双向热更新；二次检查 ladder_hook + 保存原值 + 写入同一把锁）*/
 	if (need_patch) {
 		unsigned long flags;
-		u32 first_orig = 0;
+		u32 first_orig = 0, obs_orig_last = 0;
 		int cur_mode = 0, patched_now = 0;
 		bool table_full = false;
 
@@ -900,6 +904,10 @@ static int puc_pre(struct kprobe *kp, struct pt_regs *regs)
 		if (cur_mode > 0 &&
 		    (!atomic_read(&puc_poisoned) || READ_ONCE(ladder_force))) {
 			int start = (cur_mode == 2) ? 0 : (int)num - 1;
+			unsigned long last_a = rows + (unsigned long)(num - 1) * PUC_ROW_SZ + PUC_ROW_VBAT;
+			struct puc_save *last_ent = puc_find_saved_locked(last_a);
+
+			obs_orig_last = last_ent ? last_ent->orig : puc_rd_u32((const void *)last_a);
 
 			for (i = start; i < (int)num; i++) {
 				unsigned long a = rows + (unsigned long)i * PUC_ROW_SZ + PUC_ROW_VBAT;
@@ -931,6 +939,8 @@ static int puc_pre(struct kprobe *kp, struct pt_regs *regs)
 		}
 		puc_unlock(flags);
 
+		if (obs_orig_last >= 3800 && obs_orig_last <= 4700)
+			atomic_set(&puc_orig_last_vbat, (int)obs_orig_last);
 		if (table_full)
 			puc_poison("save table full");
 		if (patched_now > 0) {
@@ -998,13 +1008,15 @@ static int puc_stat_get(char *buf, const struct kernel_param *kp)
 	n += int_str(buf + n, atomic_read(&puc_skipped));
 	buf[n++] = ' ';
 	n += int_str(buf + n, atomic_read(&puc_skip_reason));
+	buf[n++] = ' ';
+	n += int_str(buf + n, atomic_read(&puc_orig_last_vbat));
 	buf[n++] = '\n';
 	return n;
 }
 
 static const struct kernel_param_ops puc_stat_ops = { .get = puc_stat_get };
 module_param_cb(puc_stat, &puc_stat_ops, NULL, 0444);
-MODULE_PARM_DESC(puc_stat, "read: calls patched kprobe_ok poisoned ladder_src desc_off skipped skip_reason");
+MODULE_PARM_DESC(puc_stat, "read: calls patched kprobe_ok poisoned ladder_src desc_off skipped skip_reason orig_last_vbat");
 
 /* ============================================================================
  * 钩子 C：WARM 温区门槛运行期可逆改写（warm_hook，统一 44.0℃ -> 49.5℃）

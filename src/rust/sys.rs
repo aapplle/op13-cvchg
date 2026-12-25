@@ -421,6 +421,10 @@ impl SysEnv {
         self.mod_dir.join("logs/.ufcs_pr")
     }
 
+    pub fn dt_chg_fv_cache_file(&self) -> PathBuf {
+        self.mod_dir.join("logs/.dt_chg_fv")
+    }
+
     pub fn ko_guard_file(&self) -> PathBuf {
         self.log_dir.join(".ko_insmod_pending")
     }

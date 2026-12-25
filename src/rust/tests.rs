@@ -25,10 +25,11 @@ use crate::control::{
     TR_RECOVERY_RISE_MA, UFCS_PR_FULL_TABLE_MIN_TEMP_01C, WIDE_R_MIN_DI_MA, WIDE_R_MOHM_THRESH,
 };
 use crate::device::{
-    check_platform_support, detect_ufcs_pr, find_elf64_defined_symbols, lookup_profile,
-    parse_kmi_key, parse_ko_modversions, probe_cell_series_from_dt, probe_cell_series_from_ps,
-    probe_ufcs_pr_from_dt, run_recon, select_ko_for_kernel, DevicePolicy, KoSelection,
-    PlatformCaps, ProtoDisableMode, SocVendor,
+    check_platform_support, detect_ufcs_pr, dt_node_enabled, find_elf64_defined_symbols,
+    lookup_profile, parse_kmi_key, parse_ko_modversions, probe_cell_series_from_dt,
+    probe_cell_series_from_ps, probe_dt_chg_cal, probe_ufcs_pr_from_dt,
+    probe_voocphy_support_from_dt, run_recon, select_ko_for_kernel, DevicePolicy, DtChgCal,
+    KoSelection, PlatformCaps, ProtoDisableMode, SocVendor,
 };
 use crate::netlink::uevent_is_power_supply;
 use crate::power::{cap_for_proto_with_imax, cap_from_power};
@@ -8639,6 +8640,164 @@ fn test_insmod_error_classification_and_ko_sysfs_hardening() {
     assert!(st2.contains("KO_LAST_ERR=\n"), "{}", st2);
     let recon2 = run_recon(&env);
     assert!(!recon2.contains("ko_last_err="), "{}", recon2);
+
+    let _ = fs::remove_dir_all(base);
+}
+
+#[test]
+fn test_dt_status_filter_vbatt_num_fallback_and_auto_dt_calibration() {
+    let (base, env) = make_temp_env("dt_status_and_autocal");
+
+    // 1. dt_node_enabled honors DT NUL-terminated status values
+    let d_absent = base.join("st_absent");
+    let d_okay = base.join("st_okay");
+    let d_ok = base.join("st_ok");
+    let d_empty = base.join("st_empty");
+    let d_dis = base.join("st_disabled");
+    let d_fail = base.join("st_fail");
+    for d in [&d_absent, &d_okay, &d_ok, &d_empty, &d_dis, &d_fail] {
+        fs::create_dir_all(d).unwrap();
+    }
+    fs::write(d_okay.join("status"), b"okay\0").unwrap();
+    fs::write(d_ok.join("status"), b"ok\0").unwrap();
+    fs::write(d_empty.join("status"), b"\0").unwrap();
+    fs::write(d_dis.join("status"), b"disabled\0").unwrap();
+    fs::write(d_fail.join("status"), b"fail\0").unwrap();
+    assert!(dt_node_enabled(&d_absent));
+    assert!(dt_node_enabled(&d_okay));
+    assert!(dt_node_enabled(&d_ok));
+    assert!(dt_node_enabled(&d_empty));
+    assert!(!dt_node_enabled(&d_dis));
+    assert!(!dt_node_enabled(&d_fail));
+
+    // 2. Disabled overlay nodes are skipped (both fast-path with disabled ancestor & recursive walk)
+    //    while enabled nodes and qcom,vbatt_num fallback succeed.
+    let dis_glink = env.dt_root.join("soc/qcom,pmic_glink/qcom,battery_charger");
+    fs::create_dir_all(&dis_glink).unwrap();
+    fs::write(env.dt_root.join("soc/qcom,pmic_glink/status"), b"disabled\0").unwrap();
+    fs::write(dis_glink.join("oplus,batt_num"), 2u32.to_be_bytes()).unwrap();
+
+    let dis_vooc = env.dt_root.join("soc/oplus,vooc");
+    fs::create_dir_all(&dis_vooc).unwrap();
+    fs::write(dis_vooc.join("status"), b"disabled\0").unwrap();
+    fs::write(dis_vooc.join("oplus,voocphy_support"), 3u32.to_be_bytes()).unwrap();
+
+    let dis_ufcs = env.dt_root.join("soc/oplus,ufcs_charge");
+    fs::create_dir_all(&dis_ufcs).unwrap();
+    fs::write(dis_ufcs.join("status"), b"disabled\0").unwrap();
+    fs::write(dis_ufcs.join("oplus,support_pr"), b"").unwrap();
+    fs::write(
+        dis_ufcs.join("oplus,ufcs_full_normal_sw_vbat"),
+        4420u32.to_be_bytes(),
+    )
+    .unwrap();
+    fs::write(dis_ufcs.join("oplus,curr_max_ma"), 3000u32.to_be_bytes()).unwrap();
+
+    // All disabled -> probes must ignore them
+    assert_eq!(probe_cell_series_from_dt(&env), None);
+    assert_eq!(probe_voocphy_support_from_dt(&env), None);
+    assert!(!probe_ufcs_pr_from_dt(&env));
+    assert_eq!(probe_dt_chg_cal(&env), DtChgCal::default());
+
+    // Add enabled fallback qcom,vbatt_num=1 and enabled charging nodes
+    let en_batt = env.dt_root.join("soc/alt_chg_enabled");
+    fs::create_dir_all(&en_batt).unwrap();
+    fs::write(en_batt.join("status"), b"okay\0").unwrap();
+    fs::write(en_batt.join("qcom,vbatt_num"), 1u32.to_be_bytes()).unwrap();
+
+    let en_ufcs = env.dt_root.join("soc/oplus_chg/oplus,ufcs_charge");
+    fs::create_dir_all(&en_ufcs).unwrap();
+    fs::write(en_ufcs.join("status"), b"okay\0").unwrap();
+    fs::write(en_ufcs.join("oplus,support_pr"), b"").unwrap();
+    fs::write(
+        en_ufcs.join("oplus,ufcs_full_normal_sw_vbat"),
+        4570u32.to_be_bytes(),
+    )
+    .unwrap();
+    fs::write(en_ufcs.join("oplus,curr_max_ma"), 10950u32.to_be_bytes()).unwrap();
+
+    // Decoy PPS node with curr_max_ma=5000 must NOT shadow UFCS curr_max_ma=10950
+    let en_pps = env.dt_root.join("soc/oplus,pps_charge");
+    fs::create_dir_all(&en_pps).unwrap();
+    fs::write(en_pps.join("status"), b"okay\0").unwrap();
+    fs::write(en_pps.join("oplus,curr_max_ma"), 5000u32.to_be_bytes()).unwrap();
+    fs::write(
+        en_pps.join("oplus,pps_full_normal_sw_vbat_third"),
+        4550u32.to_be_bytes(),
+    )
+    .unwrap();
+
+    let (series, series_path) = probe_cell_series_from_dt(&env).expect("qcom,vbatt_num fallback");
+    assert_eq!(series, 1);
+    assert!(series_path.ends_with("qcom,vbatt_num"));
+    assert!(probe_ufcs_pr_from_dt(&env));
+    assert_eq!(
+        probe_dt_chg_cal(&env),
+        DtChgCal {
+            ufcs_sw_vbat: Some(4570),
+            pps_sw_vbat: Some(4550),
+            ufcs_curr_max_ma: Some(10950),
+        }
+    );
+
+    // 3. Unlisted SKU with NO battery_log FV & NO ps_batt voltage_max_design auto-calibrates from DT
+    fs::write(env.device_model_cache_file(), "FUTURE_UNLISTED_1S\n").unwrap();
+    let _ = fs::remove_file(env.ps_batt_dir.join("voltage_max_design"));
+    let _ = fs::remove_file(env.ps_batt_dir.join("constant_charge_voltage_max"));
+    let _ = fs::remove_file(&env.content_file);
+    let _ = fs::remove_file(env.batt_num_cache_file());
+    let _ = fs::remove_file(env.dt_chg_fv_cache_file());
+
+    let pol = DevicePolicy::resolve(&env, 0);
+    assert!(pol.profile.is_none());
+    assert_eq!(pol.profile_label, "auto (dt-calibrated)");
+    assert_eq!(pol.cell_series, CellSeries::S1);
+    assert_eq!(pol.cell_series_source, "dt");
+    assert_eq!(pol.factory_fv, None);
+    assert_eq!(pol.fv_default, CellMv(4560));
+    assert_eq!(pol.setpoint, CellMv(4560));
+    assert_eq!(pol.pps_setpoint, CellMv(4550));
+    assert_eq!(pol.pps_no_ladder_clamp, CellMv(4530));
+    assert_eq!(pol.ufcs_cap_max, BusMa(10950));
+    assert!(pol.is_valid_voltage_hierarchy());
+    assert!(Config::default_for(&pol).validate_for(&pol).is_ok());
+
+    // Cache file written and recon exposes DT sw_vbat fields
+    assert!(env.dt_chg_fv_cache_file().is_file());
+    let recon = run_recon(&env);
+    assert!(recon.contains("dt_ufcs_sw_vbat=4570\n"), "{}", recon);
+    assert!(recon.contains("dt_pps_sw_vbat=4550\n"), "{}", recon);
+    assert!(recon.contains("dt_ufcs_curr_max_ma=10950\n"), "{}", recon);
+
+    // 4. Extreme DT bounds clamp safely while preserving voltage hierarchy & config validation
+    let _ = fs::remove_file(env.dt_chg_fv_cache_file());
+    fs::write(
+        en_ufcs.join("oplus,ufcs_full_normal_sw_vbat"),
+        4220u32.to_be_bytes(),
+    )
+    .unwrap();
+    fs::write(en_ufcs.join("oplus,curr_max_ma"), 15000u32.to_be_bytes()).unwrap();
+    fs::write(
+        en_pps.join("oplus,pps_full_normal_sw_vbat_third"),
+        4650u32.to_be_bytes(),
+    )
+    .unwrap();
+    let pol_edge = DevicePolicy::resolve(&env, 0);
+    assert_eq!(pol_edge.profile_label, "auto (dt-calibrated)");
+    assert_eq!(pol_edge.fv_default, CellMv(4350));
+    assert_eq!(pol_edge.pps_setpoint, CellMv(4340));
+    assert_eq!(pol_edge.pps_no_ladder_clamp, CellMv(4340));
+    assert_eq!(pol_edge.ufcs_cap_max, BusMa(13700));
+    assert!(pol_edge.is_valid_voltage_hierarchy());
+    assert!(Config::default_for(&pol_edge).validate_for(&pol_edge).is_ok());
+
+    // 5. Built-in calibrated SKU (PJZ110) ignores DT auto-calibration (zero regression)
+    fs::write(env.device_model_cache_file(), "PJZ110\n").unwrap();
+    let pol_known = DevicePolicy::resolve(&env, 0);
+    assert_eq!(pol_known.profile_label, "PJZ110 (calibrated)");
+    assert_eq!(pol_known.fv_default, CellMv(4560));
+    assert_eq!(pol_known.pps_no_ladder_clamp, CellMv(4480));
+    assert_eq!(pol_known.ufcs_cap_max, BusMa(9100));
 
     let _ = fs::remove_dir_all(base);
 }

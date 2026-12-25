@@ -1390,6 +1390,8 @@ fn cleanup_transient_files(env: &SysEnv, include_ko_guard: bool) {
     let _ = fs::remove_file(logs.join(".soc_vendor"));
     let _ = fs::remove_file(logs.join(".batt_num"));
     let _ = fs::remove_file(logs.join(".voocphy_support"));
+    let _ = fs::remove_file(logs.join(".ufcs_pr"));
+    let _ = fs::remove_file(logs.join(".dt_chg_fv"));
     let _ = fs::remove_file(env.ko_last_err_file());
     if include_ko_guard {
         let _ = fs::remove_file(env.ko_guard_file());
