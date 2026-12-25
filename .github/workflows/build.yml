@@ -385,12 +385,87 @@ jobs:
           \`\`\`
           EOF
 
+          echo "IS_PRERELEASE=$IS_PRERELEASE" >> "$GITHUB_ENV"
+
+          RELEASE_ASSETS=("${{ env.ZIP_PATH }}" 产物/SHA256SUMS.txt)
+          cp release_notes.md 产物/changelog.md
+          RELEASE_ASSETS+=(产物/changelog.md)
+
+          if [ "$IS_PRERELEASE" = "false" ]; then
+            MOD_VER="${{ env.MOD_VER }}"
+            VERSION_CODE=$(awk -F= '$1=="versionCode"{print $2; exit}' 产物/cvchg/module.prop | tr -d '\r[:space:]')
+            if [[ ! "$VERSION_CODE" =~ ^[0-9]+$ ]] || [ "$VERSION_CODE" -le 0 ]; then
+              echo "::error::Invalid versionCode in 产物/cvchg/module.prop: '$VERSION_CODE'"
+              exit 1
+            fi
+            MOD_VER="$MOD_VER" VERSION_CODE="$VERSION_CODE" python3 - <<'PY'
+          import json, os
+
+          ver = os.environ["MOD_VER"]
+          code = int(os.environ["VERSION_CODE"])
+          base = "https://cvchg.star0.dpdns.org"
+          data = {
+              "version": ver,
+              "versionCode": code,
+              "zipUrl": f"{base}/cvchg-universal-{ver}.zip",
+              "changelog": f"{base}/changelog.md",
+          }
+          with open("产物/update.json", "w", encoding="utf-8", newline="\n") as f:
+              json.dump(data, f, ensure_ascii=False, indent=2)
+              f.write("\n")
+          PY
+            cat 产物/update.json
+            RELEASE_ASSETS+=(产物/update.json)
+          fi
+
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" "${{ env.ZIP_PATH }}" 产物/SHA256SUMS.txt --clobber
+            gh release upload "$TAG" "${RELEASE_ASSETS[@]}" --clobber
             gh release edit "$TAG" --title "cvchg ${TAG} (Universal Multi-KMI Rust)${TITLE_SUFFIX}" --notes-file release_notes.md --prerelease="$IS_PRERELEASE"
           else
-            gh release create "$TAG" "${{ env.ZIP_PATH }}" 产物/SHA256SUMS.txt \
+            gh release create "$TAG" "${RELEASE_ASSETS[@]}" \
               --title "cvchg ${TAG} (Universal Multi-KMI Rust)${TITLE_SUFFIX}" \
               --notes-file release_notes.md \
               "${PRERELEASE_ARGS[@]}"
           fi
+
+      - name: Prepare Cloudflare Pages bundle (stable releases only)
+        if: (startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.release_tag != '')) && env.IS_PRERELEASE == 'false'
+        run: |
+          rm -rf cf_dist
+          mkdir -p cf_dist
+          cp 产物/update.json cf_dist/update.json
+          cp 产物/changelog.md cf_dist/changelog.md
+          cp 产物/SHA256SUMS.txt cf_dist/SHA256SUMS.txt
+          cp "${{ env.ZIP_PATH }}" "cf_dist/cvchg-universal-${{ env.MOD_VER }}.zip"
+          cat > cf_dist/_headers <<'EOF'
+          /update.json
+            Cache-Control: public, max-age=60
+          /changelog.md
+            Cache-Control: public, max-age=60
+          /SHA256SUMS.txt
+            Cache-Control: public, max-age=60
+          /*.zip
+            Cache-Control: public, max-age=31536000, immutable
+          EOF
+          cat > cf_dist/index.html <<'EOF'
+          <!doctype html>
+          <html lang="zh-CN">
+          <head>
+            <meta charset="utf-8">
+            <meta http-equiv="refresh" content="0;url=https://github.com/aapplle/op13-cvchg/releases">
+            <title>cvchg Updates</title>
+          </head>
+          <body>
+            <a href="https://github.com/aapplle/op13-cvchg/releases">cvchg Releases</a>
+          </body>
+          </html>
+          EOF
+          ls -la cf_dist
+
+      - name: Deploy update feed to Cloudflare Pages
+        if: (startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.release_tag != '')) && env.IS_PRERELEASE == 'false'
+        uses: cloudflare/wrangler-action@v4
+        with:
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          command: pages deploy cf_dist --project-name=cvchg-updates --branch=main
