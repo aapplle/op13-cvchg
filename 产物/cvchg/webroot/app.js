@@ -31,6 +31,7 @@
     "4": "DCP 5V",
     "6": "PD (不接管)",
     "8": "PPS",
+    "13": "VOOC",
     "14": "SVOOC",
     "15": "UFCS"
   };
@@ -2745,10 +2746,35 @@
     return String(s || "").split("|").map(function (x) { return x.trim(); }).filter(Boolean);
   }
 
+  function fmtAdvAdapterLabel(raw) {
+    var s = String(raw || "").trim();
+    if (!s) return "";
+    var low = s.toLowerCase();
+    var map = {
+      pps: "PPS",
+      pd: "PD",
+      svooc: "SVOOC",
+      vooc: "VOOC",
+      ufcs: "UFCS",
+      qc: "QC",
+      sdp: "SDP",
+      cdp: "CDP",
+      dcp: "DCP"
+    };
+    if (map[low]) return map[low];
+    var idx = low.indexOf("_");
+    if (idx > 0) {
+      var head = low.slice(0, idx);
+      var tail = s.slice(idx + 1);
+      if (map[head] && tail) return map[head] + " (" + tail + ")";
+    }
+    return s.toUpperCase();
+  }
+
   function updateAdvCardSummary(kv) {
     if (!kv) return;
     var parts = [];
-    if (kv.ADAPTER_T && kv.ADAPTER_T !== "dcp") parts.push(kv.ADAPTER_T);
+    if (kv.ADAPTER_T && kv.ADAPTER_T !== "dcp") parts.push(fmtAdvAdapterLabel(kv.ADAPTER_T));
     else if (kv.USB_REAL_TYPE) parts.push(kv.USB_REAL_TYPE);
     else if (kv.ONLINE === "1") parts.push(PROTO_MAP[kv.CHARGE_TYPE] || "已连接");
     var adpPw = resolveAdvPowerMw(kv);
@@ -2793,9 +2819,10 @@
     setText("advSheetSub", subText);
 
     var isOnline = kv.ONLINE === "1";
-    var isVooc = kv.CHARGE_TYPE === "13" || kv.CHARGE_TYPE === "14" || kv.ADAPTER_T === "svooc" || kv.ADAPTER_T === "vooc";
-    var isUfcs = kv.CHARGE_TYPE === "15" || (kv.ADAPTER_T && kv.ADAPTER_T.indexOf("ufcs") === 0);
-    var isPps = kv.CHARGE_TYPE === "8" || kv.ADAPTER_T === "pps";
+    var ctZero = !kv.CHARGE_TYPE || kv.CHARGE_TYPE === "0";
+    var isVooc = kv.CHARGE_TYPE === "13" || kv.CHARGE_TYPE === "14" || (ctZero && kv.ADAPTER_T && kv.ADAPTER_T.indexOf("vooc") >= 0);
+    var isUfcs = kv.CHARGE_TYPE === "15" || (ctZero && kv.ADAPTER_T && kv.ADAPTER_T.indexOf("ufcs") === 0);
+    var isPps = kv.CHARGE_TYPE === "8" || (ctZero && kv.ADAPTER_T === "pps");
     var frag = document.createDocumentFragment();
     var pMap = PROTO_MAP[kv.CHARGE_TYPE] || ("type=" + (kv.CHARGE_TYPE || "0"));
     var protoItems = [
@@ -2869,7 +2896,8 @@
     };
     var pdoLines = [];
     if (isVooc) {
-      pdoLines.push("SVOOC 私有协议无 PDO/APDO 档位（仅通过 SID 与协商功率握手）");
+      var voocLabel = (kv.CHARGE_TYPE === "13" || (ctZero && kv.ADAPTER_T === "vooc")) ? "VOOC" : "SVOOC";
+      pdoLines.push(voocLabel + " 私有协议无 PDO/APDO 档位（仅通过 SID 与协商功率握手）");
     }
     var uPdos = splitPipe(kv.UFCS_PDOS);
     for (var ui = 0; ui < uPdos.length; ui++) pdoLines.push("UFCS " + uPdos[ui]);

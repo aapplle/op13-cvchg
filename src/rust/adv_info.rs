@@ -1218,7 +1218,9 @@ pub fn cmd_adv_info(env: &SysEnv, refresh: bool) -> String {
         &oplus_root.join("battery").join("ppschg_ing"),
     ])
     .and_then(|s| parse_i64_strict(&s));
-    let pps_pw = if (is_pps_live || is_ufcs_live) && ppschg_ing != Some(0) {
+    let pps_pw_active =
+        (is_pps_live && ppschg_ing != Some(0)) || (is_ufcs_live && ppschg_ing == Some(1));
+    let pps_pw = if pps_pw_active {
         read_first_existing_trimmed(&[
             &env.batt_dir.join("ppschg_power"),
             &oplus_root.join("battery").join("ppschg_power"),

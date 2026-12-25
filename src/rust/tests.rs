@@ -10253,6 +10253,37 @@ fn test_adv_info_audit_regressions_streaming_utf8_boundaries_and_tracker() {
     assert!(out_pd.contains("UFCS_VOTERS=\n"), "PD must not bleed stale UFCS voters: {}", out_pd);
     assert!(out_pd.contains("PPS_VOTERS=\n"), "PD must not bleed stale PPS voters: {}", out_pd);
 
+    // PPS with ppschg_ing=0: suppresses stale ppschg_power while still emitting PPS_VOTERS
+    fs::write(penv.batt_dir.join("ppschg_ing"), "0\n").unwrap();
+    fs::write(
+        &penv.content_file,
+        ",320,320,4355,4355,-878,84,88,1,8,8777,0x69006413,105\n",
+    )
+    .unwrap();
+    let (rc_pps0, out_pps0) = dispatch_webui(&penv, &["adv_info".into()]);
+    assert_eq!(rc_pps0, 0);
+    assert!(out_pps0.contains("LIVE_PPS_POWER_MW=\n"), "ppschg_ing=0 must suppress ppschg_power: {}", out_pps0);
+    assert!(out_pps0.contains("PPS_VOTERS=MAX_VOTER=en=1 v=5000|CABLE_MAX_VOTER=en=1 v=5000\n"), "{}", out_pps0);
+
+    // UFCS (charge_type=15): when ppschg_ing node is absent, must NOT bleed stale PPS ppschg_power;
+    // when ppschg_ing=1 explicitly, emits normalized LIVE_PPS_POWER_MW alongside UFCS_VOTERS.
+    let _ = fs::remove_file(penv.batt_dir.join("ppschg_ing"));
+    fs::write(
+        &penv.content_file,
+        ",320,320,4355,4355,-2000,84,88,1,15,9000,0x69006413,105\n",
+    )
+    .unwrap();
+    let (rc_u_noing, out_u_noing) = dispatch_webui(&penv, &["adv_info".into()]);
+    assert_eq!(rc_u_noing, 0);
+    assert!(out_u_noing.contains("LIVE_PPS_POWER_MW=\n"), "UFCS without ppschg_ing must not bleed stale ppschg_power: {}", out_u_noing);
+    assert!(out_u_noing.contains("UFCS_VOTERS=MAX_VOTER=en=1 v=9100|BASE_MAX_VOTER=en=1 v=3000\n"), "{}", out_u_noing);
+    assert!(out_u_noing.contains("PPS_VOTERS=\n"), "UFCS must not emit PPS voters: {}", out_u_noing);
+
+    fs::write(penv.batt_dir.join("ppschg_ing"), "1\n").unwrap();
+    let (rc_u_ing1, out_u_ing1) = dispatch_webui(&penv, &["adv_info".into()]);
+    assert_eq!(rc_u_ing1, 0);
+    assert!(out_u_ing1.contains("LIVE_PPS_POWER_MW=55000\n"), "UFCS with ppschg_ing=1 may emit active power: {}", out_u_ing1);
+
     // normalize_pps_power_mw unit coverage (W -> mW, mW pass-through, 0/invalid -> empty)
     assert_eq!(crate::adv_info::normalize_pps_power_mw("55"), "55000");
     assert_eq!(crate::adv_info::normalize_pps_power_mw("100"), "100000");
