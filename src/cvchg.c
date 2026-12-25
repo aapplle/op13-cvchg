@@ -1603,16 +1603,18 @@ static bool warm_scan_init_and_reset(unsigned long fn_init, unsigned long fn_rst
 	return true;
 }
 
-/* 扫描 monitor_work 序言前 24 条指令，查找 sub xRd, x0, #imm（container_of 偏移）。
+/* 扫描 monitor_work 序言前 24 条指令（遇首个分支/调用或下一函数 paciasp 停止，兼容 Clang 19+
+ * shrink-wrapping 延后出现的首个本函数 paciasp），查找 sub xRd, x0, #imm（container_of 偏移）。
  * 单候选直接采用（兼容旧固件）；ColorOS 17.0.2.30x+ 新状态机可能出现多个候选
- * （如 6.18 PPS 序言：x24 = x0 - 0x120 为 chip 字段内部指针，x20 = x0 - 0x170 才是 chip
- * 基址），此时统计各候选寄存器被当作 x0 实参传入调用（mov x0, xR / mov w0, wR）的次数，
+ * （如 PPS 序言：x24 = x0 - 0x120/0x140 为 &chip->wired_topic，x20 = x0 - 0x170/0x190 才是 chip
+ * 基址），此时仅统计各候选寄存器被当作 64 位指针实参传入调用（mov x0, xR）的次数，
  * 最高票唯一且非零才接受，否则 fail-closed（写前仍有四重内存指纹兜底）。 */
 static bool warm_scan_work_off(unsigned long fn, int *work_off)
 {
 	int cand_off[4], cand_reg[4], cand_uses[4];
 	int n_cand = 0, n_insns, best = -1, best_cnt = 0;
 	bool tie = false;
+	bool saw_pac = a64_is_pac_entry(cv_rd32(fn));
 	int i, j;
 
 	for (i = 0; i < 24; i++) {
@@ -1620,7 +1622,14 @@ static bool warm_scan_work_off(unsigned long fn, int *work_off)
 		u32 rd;
 		int imm;
 
-		if (i > 0 && a64_is_pac_entry(w))
+		if (i > 0 && a64_is_pac_entry(w)) {
+			if (!saw_pac && i <= 12) {
+				saw_pac = true;
+				continue;
+			}
+			break;
+		}
+		if (a64_is_branch(w))
 			break;
 		if ((w & 0xFFC003E0u) != 0xD1000000u)
 			continue;
@@ -1656,8 +1665,7 @@ static bool warm_scan_work_off(unsigned long fn, int *work_off)
 		u32 w = cv_rd32(fn + (unsigned long)i * 4);
 		u32 rm;
 
-		if ((w & 0xFFE0FFE0u) != 0xAA0003E0u &&	/* mov x0, xR */
-		    (w & 0xFFE0FFE0u) != 0x2A0003E0u)	/* mov w0, wR */
+		if ((w & 0xFFE0FFE0u) != 0xAA0003E0u)	/* 仅统计 64 位指针实参 mov x0, xR */
 			continue;
 		rm = a64_rm(w);
 		for (j = 0; j < n_cand; j++) {
