@@ -212,6 +212,7 @@ pub struct DesiredHooks {
     pub warm: bool,
     pub pdo: bool,
     pub pps_unlock_55w: bool,
+    pub pps_unlock_canary: bool,
     pub pps_ibat_target_ma: i64,
     pub svooc_full: bool,
     pub svooc_warm: bool,
@@ -880,6 +881,7 @@ impl ControlEngine {
         &self,
         warm_stat: Option<&WarmStat>,
         svooc_stat: Option<&SvoocStat>,
+        pps_unlock_stat: Option<&PpsUnlockStat>,
         cvchg_loaded: bool,
         force_write: bool,
     ) -> DesiredHw {
@@ -1000,7 +1002,9 @@ impl ControlEngine {
             0
         };
 
+        let pps_unlock_canary = pps_unlock_stat.is_some_and(|st| st.canary);
         let pps_unlock_55w = cvchg_loaded
+            && !pps_unlock_canary
             && self.batt.charge_type == FastProto::Pps.chgtype()
             && self.caps.has_pps_curr
             && self.policy.pps_55w_unlockable
@@ -1027,6 +1031,7 @@ impl ControlEngine {
                 warm: gates.warm,
                 pdo: allow_ufcs_pps && self.batt.charge_type == 15,
                 pps_unlock_55w,
+                pps_unlock_canary,
                 pps_ibat_target_ma,
                 svooc_full: allow_svooc && self.cfg.full_hook_enable == 1,
                 svooc_warm: gates.svooc_warm,
@@ -1066,6 +1071,7 @@ impl ControlEngine {
         let hw = self.desired_hw(
             obs.warm_stat.as_ref(),
             obs.svooc_stat.as_ref(),
+            obs.pps_unlock_stat.as_ref(),
             obs.cvchg_loaded,
             force_write,
         );
@@ -1666,8 +1672,13 @@ impl ControlEngine {
         self.ladder_health_ms = obs.now_ms;
         self.session.last_drop_ms = obs.now_ms;
         self.session.shell_gate_active = false;
-        let hw =
-            self.desired_hw(obs.warm_stat.as_ref(), obs.svooc_stat.as_ref(), obs.cvchg_loaded, false);
+        let hw = self.desired_hw(
+            obs.warm_stat.as_ref(),
+            obs.svooc_stat.as_ref(),
+            None,
+            obs.cvchg_loaded,
+            false,
+        );
         (hw, ev)
     }
 
@@ -1940,8 +1951,13 @@ impl ControlEngine {
             Self::log(ev, format!("{} -> release all & exit", reason));
             self.enter_phase(ChargePhase::Idle, false);
         }
-        let hw =
-            self.desired_hw(obs.warm_stat.as_ref(), obs.svooc_stat.as_ref(), obs.cvchg_loaded, false);
+        let hw = self.desired_hw(
+            obs.warm_stat.as_ref(),
+            obs.svooc_stat.as_ref(),
+            obs.pps_unlock_stat.as_ref(),
+            obs.cvchg_loaded,
+            false,
+        );
         TickOutput {
             hw,
             events: std::mem::take(ev),
@@ -1959,7 +1975,13 @@ impl ControlEngine {
             }
             Self::log(&mut ev, format!("unplugged (usb_online={}), exit", usb_str));
             return TickOutput {
-                hw: self.desired_hw(obs.warm_stat.as_ref(), obs.svooc_stat.as_ref(), obs.cvchg_loaded, false),
+                hw: self.desired_hw(
+                    obs.warm_stat.as_ref(),
+                    obs.svooc_stat.as_ref(),
+                    obs.pps_unlock_stat.as_ref(),
+                    obs.cvchg_loaded,
+                    false,
+                ),
                 events: ev,
                 sleep_ms: 0,
                 exit_code: Some(0),

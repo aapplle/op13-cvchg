@@ -66,10 +66,9 @@ use proto::TimerResetStrategy as TrStrategy;
 pub use thermal::{thermal_anti_windup_margin, TfgGuardState, ThermalInput, ThermalState};
 pub use thresholds::{
     effective_temp_bounds_with_svooc, file_meta_sig, parse_pps_unlock_stat, parse_svooc_stat,
-    parse_warm_stat, pps_55w_unlock_active, read_effective_temp_bounds, read_pps_unlock_stat,
-    read_proto_status_votes, read_svooc_stat, read_tfg_stat, read_warm_stat,
-    timer_reset_poll_should_break, LadderMode, SvoocSoftExitTracker,
-    SVOOC_EXIT_LOW_VBUS_FALLBACK_MS,
+    parse_warm_stat, pps_55w_unlock_active, read_effective_temp_bounds, read_proto_status_votes,
+    read_svooc_stat, read_tfg_stat, read_warm_stat, timer_reset_poll_should_break, LadderMode,
+    SvoocSoftExitTracker, SVOOC_EXIT_LOW_VBUS_FALLBACK_MS,
 };
 #[cfg(test)]
 pub use thresholds::{
@@ -372,10 +371,6 @@ fn svooc_canary_tripped(env: &SysEnv) -> bool {
     read_num_val(&env.cvchg_param_dir.join("svooc_canary")) != 0
 }
 
-fn pps_unlock_canary_tripped(env: &SysEnv) -> bool {
-    read_pps_unlock_stat(env).is_some_and(|st| st.canary)
-}
-
 impl HwReconciler {
     fn sync_proto_switches(&mut self, env: &SysEnv, want: (u8, u8, u8, u8), force: bool) {
         if force || self.last_proto_switches != Some(want) {
@@ -546,19 +541,11 @@ impl HwReconciler {
         if pps_u_path.exists() && pps_t_path.exists() {
             let cur_u = parse_kernel_bool(&read_trimmed(&pps_u_path).unwrap_or_default());
             let cur_t = read_num_val(&pps_t_path);
-            let pps_canary = h.pps_unlock_55w && pps_unlock_canary_tripped(env);
-            if pps_canary {
-                if !self.pps_canary_logged {
-                    self.pps_canary_logged = true;
-                    log_line("PPS_UNLOCK_55W_CANARY_TRIPPED -> disabling pps_unlock_55w");
-                }
-                if self.pps_unlock_on || cur_u || self.pps_ibat_target_ma != 0 || cur_t != 0 {
-                    let _ = cv_set(env, "pps_unlock_55w", "0");
-                    let _ = cv_set(env, "pps_ibat_target_ma", "0");
-                }
-                self.pps_unlock_on = false;
-                self.pps_ibat_target_ma = 0;
-            } else if h.pps_unlock_55w && h.pps_ibat_target_ma > 0 {
+            if h.pps_unlock_canary && !self.pps_canary_logged {
+                self.pps_canary_logged = true;
+                log_line("PPS_UNLOCK_55W_CANARY_TRIPPED -> disabling pps_unlock_55w");
+            }
+            if h.pps_unlock_55w && h.pps_ibat_target_ma > 0 {
                 let tgt_ok = if cur_t == h.pps_ibat_target_ma
                     && self.pps_ibat_target_ma == h.pps_ibat_target_ma
                 {
@@ -579,7 +566,7 @@ impl HwReconciler {
             } else if self.pps_unlock_on || cur_u || self.pps_ibat_target_ma != 0 || cur_t != 0 {
                 let _ = cv_set(env, "pps_unlock_55w", "0");
                 let _ = cv_set(env, "pps_ibat_target_ma", "0");
-                if self.pps_unlock_on || cur_u {
+                if (self.pps_unlock_on || cur_u) && !h.pps_unlock_canary {
                     log_line("PPS_UNLOCK_55W off");
                 }
                 self.pps_unlock_on = false;

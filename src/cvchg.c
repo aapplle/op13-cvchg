@@ -4231,6 +4231,40 @@ static inline bool pps_ibat_orig_eligible_for_target(s32 orig, int tgt)
 	return false;
 }
 
+/* 识别写通用目的寄存器的 ARM64 序言指令（严格排除 STR/STP/PRFM/CMP/CMN/TST/CCMP/分支/提示/SIMD） */
+static inline bool a64_clobbers_regs(u32 w, u32 *r1, u32 *r2)
+{
+	*r1 = 31u;
+	*r2 = 31u;
+
+	if ((w & 0x1C000000u) == 0x10000000u) {
+		*r1 = a64_rd(w);
+		return *r1 < 31u;
+	}
+	if ((w & 0x0E000000u) == 0x0A000000u) {
+		if ((w & 0x1FE00C00u) == 0x1A400000u)
+			return false;
+		*r1 = a64_rd(w);
+		return *r1 < 31u;
+	}
+	if ((w & 0x3F000000u) == 0x18000000u) {
+		*r1 = a64_rd(w);
+		return *r1 < 31u;
+	}
+	if ((w & 0x3E400000u) == 0x28400000u) {
+		*r1 = a64_rd(w);
+		*r2 = (w >> 10) & 0x1Fu;
+		return *r1 < 31u || *r2 < 31u;
+	}
+	if ((w & 0x3E000000u) == 0x38000000u &&
+	    ((w >> 22) & 3u) != 0u &&
+	    (w & 0xFEC00000u) != 0xF8800000u) {
+		*r1 = a64_rd(w);
+		return *r1 < 31u;
+	}
+	return false;
+}
+
 static bool pps_ibat_scan_monitor_work(unsigned long fn, int *third_off_out, int *oplus_off_out)
 {
 	bool reg_valid[32] = { false };
@@ -4260,17 +4294,34 @@ static bool pps_ibat_scan_monitor_work(unsigned long fn, int *third_off_out, int
 		if ((w & 0xFFE0FFE0u) == 0xAA0003E0u) {
 			u32 rd = a64_rd(w), rm = a64_rm(w);
 
-			if (rd < 31u && rm < 31u && reg_valid[rm]) {
-				reg_valid[rd] = true;
-				reg_delta[rd] = reg_delta[rm];
+			if (rd < 31u) {
+				if (rm < 31u && reg_valid[rm]) {
+					reg_valid[rd] = true;
+					reg_delta[rd] = reg_delta[rm];
+				} else {
+					reg_valid[rd] = false;
+				}
 			}
 		} else if ((w & 0xFFC00000u) == 0xD1000000u) {
 			u32 rd = a64_rd(w), rn = a64_rn(w);
 			int imm = (int)a64_imm12(w);
 
-			if (rd < 31u && rn < 31u && reg_valid[rn] && imm >= 0x40) {
-				reg_valid[rd] = true;
-				reg_delta[rd] = reg_delta[rn] - imm;
+			if (rd < 31u) {
+				if (rn < 31u && reg_valid[rn] && imm >= 0x40) {
+					reg_valid[rd] = true;
+					reg_delta[rd] = reg_delta[rn] - imm;
+				} else {
+					reg_valid[rd] = false;
+				}
+			}
+		} else {
+			u32 c1, c2;
+
+			if (a64_clobbers_regs(w, &c1, &c2)) {
+				if (c1 < 31u)
+					reg_valid[c1] = false;
+				if (c2 < 31u)
+					reg_valid[c2] = false;
 			}
 		}
 	}
@@ -4436,7 +4487,7 @@ static void pps_ibat_handle(unsigned long work_base)
 		return;
 
 	/* 热路径免锁短路 */
-	if (READ_ONCE(pps_ibat.captured)) {
+	if (smp_load_acquire(&pps_ibat.captured)) {
 		if (!gate)
 			return;
 		if (READ_ONCE(pps_ibat.active) &&
@@ -4467,7 +4518,7 @@ static void pps_ibat_handle(unsigned long work_base)
 		pps_ibat.oplus_addr = oplus_a;
 		pps_ibat.orig_third = v_third;
 		pps_ibat.orig_oplus = v_oplus;
-		pps_ibat.captured = true;
+		smp_store_release(&pps_ibat.captured, true);
 		rc = 2; /* captured */
 		log_orig = v_third;
 		log_oplus = v_oplus;

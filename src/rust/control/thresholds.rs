@@ -542,11 +542,6 @@ pub fn parse_pps_unlock_stat(raw: &str) -> Option<PpsUnlockStat> {
     })
 }
 
-pub fn read_pps_unlock_stat(env: &SysEnv) -> Option<PpsUnlockStat> {
-    let raw = read_trimmed(&env.cvchg_param_dir.join("pps_unlock_stat"))?;
-    parse_pps_unlock_stat(&raw)
-}
-
 /// Unified high-temperature handover & hook ceiling bounds (single source of truth across
 /// `control/`, `service.rs`, and `webui.rs`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

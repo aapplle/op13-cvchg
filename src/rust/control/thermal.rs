@@ -219,7 +219,11 @@ impl ThermalState {
 
         self.ith_cur = self.ith_cur.clamp(floor, cap);
         self.ceil = self.ith_cur;
-        self.last_target = Some(target);
+        // Do not advance `last_target` on a discharging tick so day/night target transition edges
+        // are deferred cleanly to the next charging tick rather than silently swallowed.
+        if !inp.discharging {
+            self.last_target = Some(target);
+        }
         BusMa(self.ceil)
     }
 

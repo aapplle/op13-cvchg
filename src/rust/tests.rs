@@ -7129,8 +7129,8 @@ fn test_hook_gates_zero_leak_on_5v_dcp_pd_and_post_full_trickle() {
     assert_eq!(o_hot.hw.hooks.shell_inject_val, Some(360));
 
     // 5. desired_hw(&self) purity: repeated calls return identical snapshots without mutating state
-    let hw_a = ctl.engine.desired_hw(None, sv_ok.as_ref(), true, false);
-    let hw_b = ctl.engine.desired_hw(None, sv_ok.as_ref(), true, false);
+    let hw_a = ctl.engine.desired_hw(None, sv_ok.as_ref(), None, true, false);
+    let hw_b = ctl.engine.desired_hw(None, sv_ok.as_ref(), None, true, false);
     assert_eq!(hw_a, hw_b);
 
     let _ = fs::remove_dir_all(&base);
@@ -9613,8 +9613,33 @@ fn test_thermal_drop_anchors_live_current_and_night_to_day_recovers_cv() {
     );
 
     // 5. Unlocked night -> day transition (`35.0°C -> 49.5°C`) recovers gently above 910mA!
+    // First inject a single `discharging=true` tick right on the night->day edge to verify
+    // `ThermalState::step` does NOT swallow `last_target` on a discharging tick.
     eng.active_mut().unwrap().pid.ratchet.locked = false;
     eng.session.thermal.last_target = Some(350);
+    now += 1000;
+    let mut dis_batt = mk_batt(87, 4380, 0, 372);
+    dis_batt.discharging = true;
+    let o_dis_edge = eng.step_tick(&TickObs {
+        now_ms: now,
+        usb_online: Some(true),
+        adapter_power: 100_000,
+        cpa_power: 100_000,
+        cvchg_loaded: true,
+        batt: Some(dis_batt),
+        night_active: false,
+        ..TickObs::default()
+    });
+    assert!(
+        eng.active().unwrap().cv_stage.is_cv_only(),
+        "discharging edge tick should defer recovery rather than swallow it: {:?}",
+        o_dis_edge.events
+    );
+    assert_eq!(
+        eng.session.thermal.last_target,
+        Some(350),
+        "discharging tick must preserve prev thermal target for next charging tick"
+    );
     now += 1000;
     let o_rec = eng.step_tick(&TickObs {
         now_ms: now,
@@ -10452,12 +10477,9 @@ fn test_pps_55w_runtime_unlock_dt_gate_power_reconciler_and_webui() {
         Some("1")
     );
 
-    // 5. Kernel canary trip must force HwReconciler to disarm pps_unlock_55w & target_ma to 0
-    fs::write(
-        env.cvchg_param_dir.join("pps_unlock_stat"),
-        "1 1 0 4400 4400 6400 1 1\n",
-    )
-    .unwrap();
+    // 5. Kernel canary trip must disarm pps_unlock_55w purely from `obs.pps_unlock_stat`
+    //    WITHOUT HwReconciler re-reading `pps_unlock_stat` from sysfs (single-read invariant!).
+    let _ = fs::remove_file(env.cvchg_param_dir.join("pps_unlock_stat"));
     let out_canary = ctl.engine.step_tick(&TickObs {
         now_ms: 2000,
         usb_online: Some(true),
@@ -10477,6 +10499,9 @@ fn test_pps_55w_runtime_unlock_dt_gate_power_reconciler_and_webui() {
         }),
         ..TickObs::default()
     });
+    assert!(out_canary.hw.hooks.pps_unlock_canary);
+    assert!(!out_canary.hw.hooks.pps_unlock_55w);
+    assert_eq!(out_canary.hw.hooks.pps_ibat_target_ma, 0);
     assert_eq!(ctl.engine.effective_cap_ma(), 3000);
     ctl.apply_tick_output(out_canary);
     assert_eq!(

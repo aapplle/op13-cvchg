@@ -265,6 +265,7 @@
   var modalCallback = null;
   var lastNoticeKey = null;
   var lastTuningCfgKey = null;
+  var pps55wAutoBumpedFrom = null;
   var lastCsvListKey = null;
   var lastTopCsv = "";
   var lastActiveCsv = "";
@@ -1959,6 +1960,7 @@
     if ($("inNightStart")) $("inNightStart").value = formatHhmm(ns, 2300);
     if ($("inNightEnd")) $("inNightEnd").value = formatHhmm(ne, 700);
     state.formBaseline = baseline;
+    pps55wAutoBumpedFrom = null;
     syncFsRecoverMax(baseline.WARN_ZONE);
     setDirty(false);
   }
@@ -1966,6 +1968,7 @@
   function restoreAllFieldsFromBaseline() {
     var base = state.formBaseline;
     if (!base) return;
+    pps55wAutoBumpedFrom = null;
     for (var i = 0; i < FORM_FIELDS.length; i++) {
       var f = FORM_FIELDS[i];
       var el = $(f[1]);
@@ -2034,6 +2037,7 @@
     if (state.status) {
       lastTuningCfgKey = tuningCfgSig(state.status);
     }
+    pps55wAutoBumpedFrom = null;
   }
 
   function restoreHvFieldsFromBaseline() {
@@ -3919,15 +3923,21 @@
       if (!state.status || state.status.POLICY_PPS_55W_UNLOCKABLE !== "1" || (!curOn && state.status.HOOK_LOADED !== "1")) return;
       var nextOn = !curOn;
       setSwitch("pps55wSwitch", nextOn);
-      if (nextOn && $("inPpsCapMax")) {
-        var curPpsCap = num($("inPpsCapMax").value, 3000);
+      var capEl = $("inPpsCapMax");
+      if (nextOn && capEl) {
+        var curPpsCap = num(capEl.value, 3000);
         if (curPpsCap <= 3000) {
-          $("inPpsCapMax").value = "5000";
+          pps55wAutoBumpedFrom = capEl.value;
+          capEl.value = "5000";
           toast("已同步将待保存的 PPS_CAP_MAX 提升至 5000mA，点击应用生效");
         }
+      } else if (!nextOn && capEl && pps55wAutoBumpedFrom !== null && capEl.value === "5000") {
+        capEl.value = pps55wAutoBumpedFrom;
+        pps55wAutoBumpedFrom = null;
       }
       setDirty(isFormDirty());
     });
+    onEl("inPpsCapMax", "input", function () { pps55wAutoBumpedFrom = null; });
     onEl("timerResetSwitch", "click", function () { togglePendingSwitch("timerResetSwitch"); });
     onEl("nightThermalSwitch", "click", function () { togglePendingSwitch("nightThermalSwitch"); });
     onEl("shellInjectSwitch", "click", function () {
