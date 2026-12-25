@@ -1,8 +1,8 @@
 # 欧加系（一加 / OPPO / 真我）多协议恒压充电控制模块 `cvchg`
 
-适用设备：支持搭载 `oplus_chg_v2` + `/proc/oplus-votable` 的欧加系高通（骁龙 8 Gen3-8 Elite Extreme Gen 6）与联发科（天玑 9300–9600）机型（ColorOS / OxygenOS / realme UI，KernelSU & Magisk）。当前版本 `v2.4.2`（`versionCode=152`）已内置 59 款机型的 DTBO 标定 Profile 和 云端 5 世代 KMI 自动编译的内核负载模块。
+适用设备：支持搭载 `oplus_chg_v2` + `/proc/oplus-votable` 的欧加系高通（骁龙 8 Gen3-8 Elite Extreme Gen 6）与联发科（天玑 9300–9600）机型（ColorOS / OxygenOS / realme UI，KernelSU & Magisk）。当前版本 `v2.4.3`（`versionCode=153`）采用零硬编码机型表的运行时 DT + sysfs 全自动标定，配套云端 5 世代 KMI 自动编译内核负载模块。
 
-模块不刷分区、不改 `dtbo`、不修改原厂 `oplus_chg_v2.ko` 镜像文件，因此支持**伪回锁**和**越狱模式临时ROOT**设备。模块通过 **用户态 `/proc/oplus-votable` 恒压、闭环温控控制器 和 运行期可逆内核辅助模块 `cvchg.ko`（`ko_abi=7`）**，实现了 **UFCS（`15`）、SVOOC（`14`，AP 机型 100 mA 步进去阶梯恒压 / 高通 ADSP 机型 锚定最高功率阶梯）与 PPS（`8`）多协议恒压充电加速**；**PD（`6`）与普通 5V DCP（`4`）默认旁路交还原厂**。停用、卸载、开启系统旁路充电（PLC）或触发 `>= 49.5°C` 突破温控上限时无残留交还原厂（电芯过压红线 `FAILSAFE` 锁存除外）。
+模块不刷分区、不改 `dtbo`、不修改原厂 `oplus_chg_v2.ko` 镜像文件，因此支持**伪回锁**和**越狱模式临时ROOT**设备。模块通过 **用户态 `/proc/oplus-votable` 恒压、闭环温控控制器 和 运行期可逆内核辅助模块 `cvchg.ko`（`ko_abi=9`）**，实现了 **UFCS（`15`）、SVOOC（`14`，AP 机型 100 mA 步进去阶梯恒压 / 高通 ADSP 机型 锚定最高功率阶梯）与 PPS（`8`）多协议恒压充电加速**；**PD（`6`）与普通 5V DCP（`4`）默认旁路交还原厂**。停用、卸载、开启系统旁路充电（PLC）或触发 `>= 49.5°C` 突破温控上限时无残留交还原厂（电芯过压红线 `FAILSAFE` 锁存除外）。
 
 **Bug反馈**请通过模块诊断页**一键导出诊断包**，优先使用**GitHub Issues**反馈，要求**必须**附带**ZIP诊断包**，尽量用**清晰的语言**描述遇到的问题，次选在原帖评论区留言或私信联系。
 
@@ -23,14 +23,14 @@
 ├── tools/
 │   └── gen_symvers.py          从 Android GKI `abi.stg` 自动生成 `Module.symvers`
 ├── src/                        源码（构建唯一输入）
-│   ├── cvchg.c                 内核辅助模块源码（full/ladder/warm/pdo + SVOOC AP/ADSP + 只读 T_FG，`ko_abi=7`）
+│   ├── cvchg.c                 内核辅助模块源码（full/ladder 0-2/warm/pdo + SVOOC AP/ADSP + 只读 T_FG + 运行期金丝雀，`ko_abi=9`）
 │   ├── cvchg.symvers           内核导出符号 CRC 表（modpost 强校验）
 │   ├── rust/                   Rust 统一主控源码（main/units/device/sys/config/power/netlink/bundle/service/webui/tests + control/{mod,engine,arbiter,proto,thresholds,thermal,pid,sim,replay}）
 │   ├── legacy-shell/           v1.24.5 旧版 Shell + charger_wait.c 历史归档（只读留档，不参与打包）
 │   └── build.sh                唯一编译、测试与打包入口（支持单机与多 KMI）
 ├── 产物/
 │   └── cvchg/                  KernelSU / Magisk 模块根目录（编译二进制不入库，构建/CI 生成）
-│       ├── module.prop         模块元信息（v2.4.2 / versionCode=152）
+│       ├── module.prop         模块元信息（v2.4.3 / versionCode=153）
 │       ├── customize.sh        安装权限设置、平台门禁；覆盖升级保留 cvchg.conf 与 logs/ 并自动迁移旧键
 │       ├── service.sh          薄包装 -> exec bin/cvchg service
 │       ├── post-fs-data.sh     薄包装 -> exec bin/cvchg post-fs-data
@@ -86,7 +86,7 @@
 
 ## 核心架构
 
-### 1. 内核辅助（[src/cvchg.c](src/cvchg.c) → `bin/ko/<kmi>.ko`，`ko_abi=7`）
+### 1. 内核辅助（[src/cvchg.c](src/cvchg.c) → `bin/ko/<kmi>.ko`，`ko_abi=9`）
 
 提供 6 套运行期可逆内核机制（严格零新增 GKI 导出符号，默认加载时全关，仅由用户态按生命周期同步开关）：
 
@@ -111,7 +111,7 @@
 
 ### 2. Rust 统一静态主控（[src/rust/](src/rust/) → `bin/cvchg`）
 
-零外部 crate 依赖纯 `std` 单二进制，采用纯函数状态机 `ControlEngine::step_tick`（`ChargePhase` ADT + `DesiredHw` 声明式幂等调谐 + 两级 Min-Vote 仲裁器）、RAII `Drop` + `catch_unwind` 紧急节点释放、开机 `.ko_insmod_pending` 崩溃循环守卫与 `ko_abi=7` 软重启旧 `.ko` 自动热替换、以及纯 Rust `.zip` 脱敏诊断包导出：
+零外部 crate 依赖纯 `std` 单二进制，采用纯函数状态机 `ControlEngine::step_tick`（`ChargePhase` ADT + `DesiredHw` 声明式幂等调谐 + 两级 Min-Vote 仲裁器）、RAII `Drop` + `catch_unwind` 紧急节点释放、开机 `.ko_insmod_pending` 崩溃循环守卫、`insmod` 根因分类与 `0700` sysfs 收紧、`ko_abi=9` 软重启旧 `.ko` 自动热替换、以及纯 Rust `.zip` 脱敏诊断包导出：
 
 主控默认统一接管 `UFCS(15)`、`SVOOC(14)` 与 `PPS(8)`，`PD(6)`、`DCP(4)` 或无效功率旁路交还原厂：
 

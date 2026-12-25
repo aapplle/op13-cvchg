@@ -1,7 +1,7 @@
 # 恒压充电控制模块 `cvchg`（KernelSU / Magisk）
 
-- **当前版本**：`v2.4.2`（`versionCode=152`）
-- **适用环境**：欧加系（一加 / OPPO / 真我）搭载 `oplus_chg_v2` + `/proc/oplus-votable` 的高通与联发科（天玑 9300–9600）设备（ColorOS / OxygenOS / realme UI，KernelSU & Magisk），以一加 13（`PJZ110`）为参考基线，内置 59 款 DTBO 标定 Profile（覆盖高通与天玑全系硬件机型）与 5 世代 GKI KMI 内核模块自动路由。
+- **当前版本**：`v2.4.3`（`versionCode=153`）
+- **适用环境**：欧加系（一加 / OPPO / 真我）搭载 `oplus_chg_v2` + `/proc/oplus-votable` 的高通与联发科（天玑 9300–9600）设备（ColorOS / OxygenOS / realme UI，KernelSU & Magisk），以运行时 DT + sysfs 全自动标定替代静态机型表（覆盖高通与天玑全系新老机型）与 5 世代 GKI KMI 内核模块自动路由。
 - **工作原理**：零依赖 Rust 静态统一主控（`bin/cvchg`）+ 轻量运行期可逆内核模块（`bin/ko/<kmi>.ko`），不刷分区、不改 `dtbo`、不修改原厂驱动镜像。
 
 ---
@@ -29,7 +29,7 @@
    - **过压锁存与高电量静置恢复**：`FAILSAFE=4575 mV` 累计 `FAILSAFE_HOLD_TICKS=3` 拍（极端过压 `>= min(FAILSAFE+25, 4610) mV` 瞬锁）锁存 `CHG_DISABLE=1`；除低温压降 `< FAILSAFE_RECOVER_MV` 或拔线外，支持静置无流 `calm_ocv`（`<= warn_zone - 60 mV` 满 5s 降额复充）及高电量 30s 静置交还原厂兜底，杜绝高 SOC 死锁；单次会话连续 2 次触发自动进入原厂熔断交还。
    - **`CV_ONLY`、高 SOC 粗调超前限幅、`TIMER_RESET`（20s 稳态峰值 + 相对门槛）与 `BUS_DROP`**：高 SOC 粗调受实时实测电流超前余量约束防冲顶；`TIMER_RESET` 按协议分流（UFCS 走 `mmi_chg` 脉冲并隔离 `VOOC_DISABLE`；AP-SVOOC 走 `VOOC_DISABLE=1->0` 软退栈重握手并双禁 `UFCS_DISABLE`+`PPS_DISABLE`，含 40s/60s 恢复校验与失败熔断交还，禁止 PPS），并增强瞬时 `wired_online=0` 抗抖。
 
-4. **内核辅助 `cvchg.ko`（`ko_abi=7`）**
+4. **内核辅助 `cvchg.ko`（`ko_abi=9`）**
    - **`vote` kprobe（`full_hook` + SVOOC 满充票协同）**：严格按 `votable->name` 白名单过滤，`full_hook=1` 仅拦截 `PPS_DISABLE` / `PPS_NOT_ALLOW` / `UFCS_DISABLE` / `UFCS_NOT_ALLOW` 下的 `CHG_FULL_VOTER`（`en=0`）、`CHG_FULL_COOL_VOTER` 与 `CHG_FULL_WARM_VOTER`（`en=0, val=0`）；`svooc_full_hook=1` 独立扩展至 `VOOC_DISABLE` / `VOOC_NOT_ALLOW`，防止提前满充锁死退回 5V。
    - **`puc_strategy_get_data` kprobe（`ladder_hook`）**：通过 `puc2_strategy_register` 自动锚点定位函数与结构偏移，先校验整表再双向热同步改写末档 `target_vbat`，关钩子或卸载时恢复原值；校验或表满 fail-closed 停写（状态见 `puc_stat`）。
    - **WARM 温区改写（`warm_hook` / `svooc_warm_hook`，统一 `44.0 → 49.5°C`）**：跨 C14–C17 自动扫描 UFCS/PPS（`monitor_work` / `normal_range` / `init+reset` + `gauge_update_work` / `pps_charge_allow_check`）与 SVOOC（VOOC/VPHY 双层）滞回指纹，四重连续字段值域校验后统一将 WARM 门槛抬至 `49.5°C`（保留原厂 `50.0/51.0°C+` `OVER_HIGH` 过温强杀），消除 `44.5°C` `SWITCH_TEMP_RANGE` 与 `43.0°C` `BATT_TEMP_VOTER` 锁 5V；关闭/高温/拔线/卸载原子恢复 `44.0°C`。
@@ -44,9 +44,9 @@
 
 ```text
 cvchg/
-├── module.prop         # 模块元信息（v2.4.2 / versionCode=152）
+├── module.prop         # 模块元信息（v2.4.3 / versionCode=153）
 ├── META-INF/           # Magisk / Kitsune Mask 标准安装引导（update-binary / updater-script）
-├── customize.sh        # 安装权限设置；覆盖升级保留配置与日志（自动迁移 CAP_MAX -> UFCS_CAP_MAX），全新安装按设备 Profile 自动标定 cvchg.conf
+├── customize.sh        # 安装权限设置；覆盖升级保留配置与日志（自动迁移 CAP_MAX -> UFCS_CAP_MAX），全新安装按运行时 DT+sysfs 自动标定 cvchg.conf
 ├── service.sh          # 薄包装 -> exec bin/cvchg service（开机自启守护、多 KMI 路由、ABI 热替换、cgroup 逃逸）
 ├── post-fs-data.sh     # 薄包装 -> exec bin/cvchg post-fs-data（启动早期清理残留实例、强控节点与锁）
 ├── uninstall.sh        # 薄包装 -> exec bin/cvchg uninstall（停服、清钩子、还原壳温、rmmod、释放节点）
@@ -120,7 +120,7 @@ cvchg/
 
 ## 安装、日志与 WebUI 操作
 
-1. **安装 / 覆盖升级**：在 KernelSU 或 Magisk 管理器中刷入 `cvchg-universal-v2.4.2.zip`（或本地包 `cvchg-v2.4.2.zip`）并重启。覆盖升级自动保留已有 `cvchg.conf` 与 `logs/`（并自动迁移旧键 `CAP_MAX -> UFCS_CAP_MAX`）；全新安装自动执行 `bin/cvchg init-conf` 按当前机型写入安全标定配置。新机型可在 Root 终端（`#`）直接执行 `/data/adb/modules/cvchg/bin/cvchg recon`（不加双引号）一键采集脱敏侦察信息。
+1. **安装 / 覆盖升级**：在 KernelSU 或 Magisk 管理器中刷入 `cvchg-universal-v2.4.3.zip`（或本地包 `cvchg-v2.4.3.zip`）并重启。覆盖升级自动保留已有 `cvchg.conf` 与 `logs/`（并自动迁移旧键 `CAP_MAX -> UFCS_CAP_MAX`）；全新安装自动执行 `bin/cvchg init-conf` 按当前机型运行时 DT + sysfs 自动写入安全标定配置。新机型可在 Root 终端（`#`）直接执行 `/data/adb/modules/cvchg/bin/cvchg recon`（不加双引号）一键采集脱敏侦察信息。
 2. **日志与历史记录**：
    - 运行日志：`/data/adb/modules/cvchg/logs/cvchg.log`（超过 512KB 自动轮转，固定保留 3 份：`cvchg.log`、`.1`、`.2`）。
    - 会话记录：`logs/cvchg-run-<epoch>.csv`（历史会话自动压缩为 `.csv.gz` 并**永久保留**，不会自动删除；可在 WebUI 总览卡片、会话列表或详情弹窗中手动删除，正在写入的当前会话受保护禁止误删）。
@@ -132,6 +132,7 @@ cvchg/
 
 ## 近期版本演进
 
+- **`v2.4.3`（`versionCode=153`，`ko_abi=9`）**：① **UFCS Power-Ready（PR）全表阶梯改写（`ladder_hook=2`）**：新增 DT `oplus,ufcs_charge/oplus,support_pr` 探测与 `LadderMode`（0/1/2），对 PR 机型 UFCS 解除 `vbat_target_by_ibus` 全表锁压（`PUC_MAXSAVE=512`，`puc_stat` 追加向后兼容第 9 列 `orig_last_vbat`），兼容滞留旧版 `.ko` 自动回退模式 1 零刷屏，WebUI 全位置补齐模式 2 状态展示；② **零机型表运行时 DT + sysfs 全自动标定**：移除 59 款静态 `BUILTIN_PROFILES` 硬编码表，按「运行期 `MAX_VOTER` / `device_power` + 过滤 `status != okay` 节点的 DT 7 项属性（含正负缓存）」统一自动标定 `1S/2S`、`FV`、`PPS` 曲线钳位、三协议功率上限与 `OVER_HIGH`（保留 `fv<=4540 => +20 mV` / `fv>=4550 => +15 mV` 分段 `FAILSAFE` 护栏）；③ **内核运行期金丝雀与运维加固**：`svooc_curr_pre` 与 `warm_handle_gated` 新增运行期值域金丝雀熔断（零新增内核符号，同步导出只读 `svooc_canary` 且用户态自动短路、恢复放宽 `cur_ap <= 250` 兼容 1S 高流机型）；新增 `insmod` 失败 `dmesg`/`stderr` 根因分类器（落盘 `.ko_last_err` 并暴露至 `KO_LAST_ERR` / `recon`）及 `/sys/module/cvchg` 目录权限 `0700` 收紧；④ **控制与诊断细节修复**：新增 `TrThrottleTracker` 抑制降流回升坡期误触发 `TIMER_RESET`；导出电池循环次数 `BATT_CYCLE`（含 `ps_battery/cycle_count` 兜底）并明确 5V UFCS/PPS 涓流等待态 `CTL_PHASE=waiting_hv`。
 - **`v2.4.2`（`versionCode=152`）**：① **UFCS 功率封顶纳入 `BASE_MAX_VOTER`（纯 PDO 真值）**：跨 ColorOS 15–17（1S/2S、高通/联发科）核验 `UFCS_CURR/status` 的 `BASE_MAX_VOTER` 为纯 PDO 电流真值、无 DTBO 截断，仅在 UFCS（`15`）路径与 `cap` 取 `min`，修复部分生态充电宝/充电器虚报 `adapter_power` 与 `ADAPTER_IMAX_VOTER` 导致的过流断充（PPS/SVOOC 路径不变），并在 `recon.txt` 旁补导出 `ufcs_base_max_line`；② **统一泛化 `TIMER_RESET` 复位验收与按协议隔离熔断（UFCS + AP-SVOOC）**：将 40s 恢复 / 60s 稳态校验与单会话熔断推广至 UFCS（熔断按协议隔离互不串扰），增加 8s 电荷泵启动期瞬态放电免疫（避免启动期误取消验收），修复大电池/主动散热机型在充电头热饱和后反复无效伪插拔导致充电与风扇中断的问题；WebUI 同步补齐 `TR_VERIFY` / `TR_LATCH` 日志过滤与曲线事件标签（兼容旧版 `SVOOC_TR_LATCH`）；③ **修复 AP-SVOOC 软退栈识别**：解析 `battery_log` 的 `vooc_started`/`vooc_charging`/`vooc_online_keep`，识别插线软退栈时 `charge_type` 保持 `14` 且 `vooc_online_keep: 1->0`（及缺列 3.5s 低 VBUS 兜底），修复 `PKJ110` 等机型首次软退栈误判超时并提前熔断导致后续降挡不再伪插拔的问题；④ **`SHELL_INJECT` 重注入日志节流**：对联发科 `horae` 等系统服务周期覆写 `shell_back/emul_temp` 导致的频繁重注入做 5 分钟节流汇总（`SHELL_INJECT rearm ... count=N` / 退出汇总 `rearms=N`），消除运行日志刷屏；⑤ **修复 ColorOS `17.0.2.30x+` PPS `warm_hook` 稳态不捕获（PR #7）**：`warm_scan_work_off()` 支持多候选 `sub xR, x0, #imm` 按 64 位 `mov x0, xR` 实参频次消歧并迁移 PPS 探针至周期 `oplus_pps_monitor_work`（跨 6.1–6.18 全部 41 份 30x 固件 100% 命中，506 份旧版固件零回归）。
 - **`v2.4.1`（`versionCode=151`）**：① **修复 AP-SVOOC `TIMER_RESET` 锁死 5V 回归**：将 `TIMER_RESET` 按协议解耦（UFCS 保持 `mmi_chg` 脉冲，AP-SVOOC 改走 4 阶段 `VOOC_DISABLE=1->0` 软退栈重握手，严禁对 PPS 触发）；SVOOC 复位期双禁 `UFCS_DISABLE` + `PPS_DISABLE` 防多协议头 CPA 抢跑，闭环等待 `charge_type != 14 && vbus < 6V`（覆盖 3.0s 延迟 `check_charger_out_work`）并校验 `ap_seen` 增量防尾帧误判，失败立即退回原厂并会话熔断，成功经 40s 恢复 / 60s 稳态校验区分热衰减与定时限流；同步修复全协议 `renego=0` 宽限期满仍停 5V 的死锁，并在主循环每拍自动重试瞬态恢复失败的禁用节点；② **修复 PPS 55W 高电量掉 5V 死锁与 1S/2S 预刹车换算**：`compute_pps_envelope()` 停升区预刹车按 `CellSeries`（1S 2:1 CP / 2S 1:1）精确折算；新增 `PpsVbusFloorGuard`（`PPS_FLOOR_RELIEF`），识别 `CV_ONLY` 下内核 `vbus_min = 2 * vbat` 触底拒降 40 mV 引发的 `request vbus too low` 5 次退充死锁，单次受限对齐至内核 `±200 mA` 死区内；③ **WebUI 与 Magisk 刷入修复**：补齐 `META-INF/com/google/android/{update-binary,updater-script}` 与打包门禁，修复 Magisk / Kitsune Mask 刷入报 `! Unzip error` 的问题；补齐 `SVOOC_TR_VERIFY` / `SVOOC_TR_LATCH` / `TR_GRACE_EXIT` / `PPS_FLOOR_RELIEF` 日志过滤与曲线事件标签，并标注断充脉冲仅 UFCS 生效。
 - **`v2.4.0`（`versionCode=150`）**：① **SVOOC 充电加速全面融入默认体系**：无需额外 WebUI 开关，随 `VOOC_ENABLE=1` 默认生效——47 款 AP VOOCPHY 机型支持 100 mA 去阶梯恒压、高电量首帧解锁（`svooc_init_cap_ma`）、满充判定拦截、VOOC/VPHY 双层 `49.5°C` WARM 抬升与副 CP 故障限流；高通 ADSP 机型自动进入 `VOOC_CURR` 闭环温控 + `49.5°C` WARM + 壳温协同（锁定原厂最高档位并保留电芯阶梯）；② **全协议安全护栏升级**：新增 102/102 跨代验证的保护板电量计 `T_FG` 只读防断（72.0–77.5°C 平滑降流，保留 80.0°C 原厂红线，覆盖 UFCS/PPS/SVOOC）、11V 电荷泵 VBUS 余量保护（`9780/9850 mV`）与开路尖峰跌落收敛、高 SOC 粗调超前限幅、`calm_ocv` 与高电量 30s 静置交还原厂恢复、OEM OCP 选票（`IBUS_OVER_VOTER`/`IBAT_OVER_VOTER`/`SVOOC_CURR_OCP_VOTER`）尊重、以及 `ko_abi=7` 软重启自动热替换与 C16.0.10.600 5-load 指令扫描修复；③ **配置与 WebUI 整合**：`CAP_MAX` 更名为 `UFCS_CAP_MAX`（零破坏自动迁移旧配置），`PPS_CAP_MAX`（放开至 `500..6000 mA`）与 `SVOOC_CAP_MAX` 三协议彻底解耦；壳温注入升级为默认开启 + 滞回温度门控（UFCS/PPS ≥37°C / SVOOC ≥33°C），WebUI 实时准确展示门控状态；诊断页进程与内核钩子卡片全面按功能聚合展示。
