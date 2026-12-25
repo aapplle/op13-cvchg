@@ -77,6 +77,7 @@ pub struct Config {
     pub cell_series: u8,
 }
 
+#[cfg(test)]
 impl Default for Config {
     fn default() -> Self {
         Self::default_for(&DevicePolicy::op13_baseline())

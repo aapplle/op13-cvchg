@@ -1511,6 +1511,11 @@ pub fn read_ufcs_hw_max_ma(env: &SysEnv) -> i64 {
     read_votable_client_val(env, "UFCS_CURR", "MAX_VOTER")
 }
 
+/// Read runtime stock hardware PPS max current from `PPS_CURR/status` (`MAX_VOTER`, 11V bus mA).
+pub fn read_pps_hw_max_ma(env: &SysEnv) -> i64 {
+    read_votable_client_val(env, "PPS_CURR", "MAX_VOTER")
+}
+
 /// Read runtime device rated max charging power in Watts from `oplus_chg/common/device_power` (mW -> W).
 pub fn read_device_power_w(env: &SysEnv) -> i64 {
     if let Some(common_dir) = env.adp_file.parent() {

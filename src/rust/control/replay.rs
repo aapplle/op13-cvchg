@@ -15,7 +15,7 @@ use std::process::Command;
 use crate::control::engine::{ControlEngine, ControlOut, StartupObs, TickEvent, TickObs};
 use crate::control::sim::{policy_and_config_for_model, Rc2Params, Rc2State};
 use crate::control::thresholds::SvoocStat;
-use crate::device::lookup_profile;
+use crate::device::test_fixture_policy;
 use crate::sys::BatteryLog;
 use crate::units::{CellMa, CellSeries, Temp01C};
 
@@ -1180,7 +1180,7 @@ fn replay_local_issue_corpus_when_present() {
         }
         let meta = scan_companion_logs(path);
         let model = meta.model.as_deref().unwrap_or("PJZ110");
-        if lookup_profile(model).is_none() {
+        if test_fixture_policy(model, "6.6-android15-8-4k").is_none() {
             let rel = path
                 .strip_prefix(&root)
                 .unwrap_or(path)

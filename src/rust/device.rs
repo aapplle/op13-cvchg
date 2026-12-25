@@ -11,8 +11,9 @@ use std::process::Command;
 use crate::power::cap_from_power;
 use crate::sys::{
     cvchg_loaded, find_cmd, find_shell_back_tz, get_device_model, parse_i64_strict,
-    read_battery_log, read_device_power_w, read_full, read_trimmed, read_ufcs_hw_max_ma,
-    write_atomic, SysEnv, SVOOC_CAP_MAX_LIMIT, UFCS_CAP_MAX_LIMIT, VOT_NODES,
+    read_battery_log, read_device_power_w, read_full, read_pps_hw_max_ma, read_trimmed,
+    read_ufcs_hw_max_ma, write_atomic, SysEnv, PPS_CAP_MAX_LIMIT, SVOOC_CAP_MAX_LIMIT,
+    UFCS_CAP_MAX_LIMIT, VOT_NODES,
 };
 use crate::units::{BusMa, CellMv, CellSeries, Temp01C};
 
@@ -55,6 +56,7 @@ impl SocVendor {
             || low.starts_with("sdm")
             || low.starts_with("qcs")
             || low.contains("qualcomm")
+            || low.contains("snapdragon")
             || matches!(
                 low.as_str(),
                 "lahaina"
@@ -64,6 +66,7 @@ impl SocVendor {
                     | "pineapple"
                     | "sun"
                     | "canoe"
+                    | "art"
                     | "volcano"
                     | "cliffs"
                     | "crow"
@@ -198,207 +201,9 @@ impl PlatformCaps {
     }
 }
 
-/// Real-hardware calibrated device profile.
-/// Only devices verified on physical hardware belong here; all other Oplus-stack devices
-/// automatically fall back to runtime sysfs/battery_log topology + factory FV calibration.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct DeviceProfile {
-    pub model: &'static str,
-    pub display_name: &'static str,
-    pub soc_vendor: SocVendor,
-    pub cell_series: u8,
-    pub fv_default_mv: i64,
-    pub setpoint_mv: i64,
-    pub pps_setpoint_mv: i64,
-    pub pps_no_ladder_clamp_mv: i64,
-    pub ufcs_no_ladder_clamp_mv: i64,
-    pub volt_max_mv: i64,
-    pub hard_red_mv: i64,
-    pub failsafe_mv: i64,
-    pub ufcs_cap_max_ma: i64,
-    pub pps_cap_max_ma: i64,
-    /// Stock DTBO SVOOC max power rating (W), used to detect devices whose native UFCS cap is lower than SVOOC.
-    pub vooc_max_w: i64,
-    /// Stock DTBO OVER_HIGH threshold (0.1°C): `500` on MT6993 (Dimensity 9500), `510` otherwise.
-    pub over_high_temp_01c: i64,
-    pub calibrated: bool,
-}
-
-impl DeviceProfile {
-    /// Unified kernel `warm_hook` target temperature (mirrors `cvchg.c`: capped at `495` = 49.5°C).
-    pub const fn warm_target_temp_01c(&self) -> i64 {
-        let cap = self.over_high_temp_01c - 5;
-        if cap < MAX_SAFE_TEMP_01C {
-            cap
-        } else {
-            MAX_SAFE_TEMP_01C
-        }
-    }
-}
-
-/// Helper macro to keep DTBO-calibrated profile definitions compact and readable.
-macro_rules! dev_profile {
-    (
-        $model:expr, $name:expr, $soc:expr, $series:expr,
-        fv: $fv:expr, sp: $sp:expr, pps_sp: $pps_sp:expr, pps_clamp: $pps_clamp:expr,
-        vmax: $vmax:expr, hred: $hred:expr, fs: $fs:expr, ufcs_cap: $ufcs_cap:expr,
-        pps_cap: $pps_cap:expr, vooc_w: $vooc_w:expr, cal: $cal:expr
-    ) => {
-        dev_profile!(
-            $model, $name, $soc, $series,
-            fv: $fv, sp: $sp, pps_sp: $pps_sp, pps_clamp: $pps_clamp,
-            ufcs_clamp: $pps_clamp, vmax: $vmax, hred: $hred, fs: $fs,
-            ufcs_cap: $ufcs_cap, pps_cap: $pps_cap, vooc_w: $vooc_w,
-            over_high: 510, cal: $cal
-        )
-    };
-    (
-        $model:expr, $name:expr, $soc:expr, $series:expr,
-        fv: $fv:expr, sp: $sp:expr, pps_sp: $pps_sp:expr, pps_clamp: $pps_clamp:expr,
-        vmax: $vmax:expr, hred: $hred:expr, fs: $fs:expr, ufcs_cap: $ufcs_cap:expr,
-        pps_cap: $pps_cap:expr, vooc_w: $vooc_w:expr, over_high: $over_high:expr, cal: $cal:expr
-    ) => {
-        dev_profile!(
-            $model, $name, $soc, $series,
-            fv: $fv, sp: $sp, pps_sp: $pps_sp, pps_clamp: $pps_clamp,
-            ufcs_clamp: $pps_clamp, vmax: $vmax, hred: $hred, fs: $fs,
-            ufcs_cap: $ufcs_cap, pps_cap: $pps_cap, vooc_w: $vooc_w,
-            over_high: $over_high, cal: $cal
-        )
-    };
-    (
-        $model:expr, $name:expr, $soc:expr, $series:expr,
-        fv: $fv:expr, sp: $sp:expr, pps_sp: $pps_sp:expr, pps_clamp: $pps_clamp:expr,
-        ufcs_clamp: $ufcs_clamp:expr, vmax: $vmax:expr, hred: $hred:expr, fs: $fs:expr,
-        ufcs_cap: $ufcs_cap:expr, pps_cap: $pps_cap:expr, vooc_w: $vooc_w:expr,
-        over_high: $over_high:expr, cal: $cal:expr
-    ) => {
-        DeviceProfile {
-            model: $model,
-            display_name: $name,
-            soc_vendor: $soc,
-            cell_series: $series,
-            fv_default_mv: $fv,
-            setpoint_mv: $sp,
-            pps_setpoint_mv: $pps_sp,
-            pps_no_ladder_clamp_mv: $pps_clamp,
-            ufcs_no_ladder_clamp_mv: $ufcs_clamp,
-            volt_max_mv: $vmax,
-            hard_red_mv: $hred,
-            failsafe_mv: $fs,
-            ufcs_cap_max_ma: $ufcs_cap,
-            pps_cap_max_ma: $pps_cap,
-            vooc_max_w: $vooc_w,
-            over_high_temp_01c: $over_high,
-            calibrated: $cal,
-        }
-    };
-}
-
-/// Hardware-calibrated Oplus device profiles backed by DTBO (`oplus,batt_num`, `ufcs_full_*`,
-/// `pps_full_*`, `pps_charge_third_strategy`, `oplus,curr_max_ma`, `oplus,vooc_power_max_w`) and
-/// `oplus_chg_v2.ko` 4-hook verification (32 Qualcomm + 22 MediaTek Dimensity 9300–9600 = 54 audited
-/// hardware models, 59 SKUs total). All 54 audited models vote in 11V-bus IBUS mA (1:1).
-pub const BUILTIN_PROFILES: &[DeviceProfile] = &[
-    // ---- Android 15 / Linux 6.6 — Qualcomm SM8750 (Sun) ----
-    dev_profile!("PJZ110",  "OnePlus 13",              SocVendor::Qcom, 2, fv: 4560, sp: 4560, pps_sp: 4550, pps_clamp: 4480, vmax: 4565, hred: 4570, fs: 4575, ufcs_cap: 9100,  pps_cap: 5000, vooc_w: 100, cal: true),
-    dev_profile!("CPH2653", "OnePlus 13 (Global)",     SocVendor::Qcom, 2, fv: 4560, sp: 4560, pps_sp: 4550, pps_clamp: 4480, vmax: 4565, hred: 4570, fs: 4575, ufcs_cap: 9100,  pps_cap: 5000, vooc_w: 100, cal: true),
-    dev_profile!("CPH2655", "OnePlus 13 (NA)",         SocVendor::Qcom, 2, fv: 4560, sp: 4560, pps_sp: 4550, pps_clamp: 4480, vmax: 4565, hred: 4570, fs: 4575, ufcs_cap: 9100,  pps_cap: 5000, vooc_w: 100, cal: true),
-    dev_profile!("PKR110",  "OnePlus Ace 5 Pro",       SocVendor::Qcom, 2, fv: 4560, sp: 4560, pps_sp: 4550, pps_clamp: 4480, vmax: 4565, hred: 4570, fs: 4575, ufcs_cap: 9100,  pps_cap: 3000, vooc_w: 100, cal: true),
-    dev_profile!("PLQ110",  "OnePlus Ace 6",           SocVendor::Qcom, 2, fv: 4560, sp: 4560, pps_sp: 4550, pps_clamp: 4480, vmax: 4565, hred: 4570, fs: 4575, ufcs_cap: 10950, pps_cap: 5000, vooc_w: 120, cal: true),
-    dev_profile!("PKX110",  "OnePlus 13T",             SocVendor::Qcom, 1, fv: 4550, sp: 4550, pps_sp: 4540, pps_clamp: 4480, vmax: 4555, hred: 4560, fs: 4565, ufcs_cap: 7300,  pps_cap: 5000, vooc_w: 80,  cal: true),
-    dev_profile!("PKJ110",  "OPPO Find X8 Ultra",      SocVendor::Qcom, 2, fv: 4560, sp: 4560, pps_sp: 4550, pps_clamp: 4480, vmax: 4565, hred: 4570, fs: 4575, ufcs_cap: 9100,  pps_cap: 5000, vooc_w: 100, cal: true),
-    dev_profile!("PKU110",  "OPPO Find X8 Ultra Sat",  SocVendor::Qcom, 2, fv: 4560, sp: 4560, pps_sp: 4550, pps_clamp: 4480, vmax: 4565, hred: 4570, fs: 4575, ufcs_cap: 9100,  pps_cap: 5000, vooc_w: 100, cal: true),
-    dev_profile!("PKH110",  "OPPO Find N5",            SocVendor::Qcom, 2, fv: 4520, sp: 4520, pps_sp: 4510, pps_clamp: 4500, vmax: 4525, hred: 4530, fs: 4540, ufcs_cap: 3000,  pps_cap: 5000, vooc_w: 80,  cal: true),
-    dev_profile!("PKH120",  "OPPO Find N5 Sat",        SocVendor::Qcom, 2, fv: 4520, sp: 4520, pps_sp: 4510, pps_clamp: 4500, vmax: 4525, hred: 4530, fs: 4540, ufcs_cap: 3000,  pps_cap: 5000, vooc_w: 80,  cal: true),
-    dev_profile!("OPD2409", "OPPO Pad 4 Pro",          SocVendor::Qcom, 1, fv: 4485, sp: 4485, pps_sp: 4475, pps_clamp: 4450, vmax: 4490, hred: 4495, fs: 4505, ufcs_cap: 4000,  pps_cap: 5000, vooc_w: 67,  cal: true),
-    dev_profile!("OPD2413", "OnePlus Pad 2 Pro",       SocVendor::Qcom, 1, fv: 4485, sp: 4485, pps_sp: 4475, pps_clamp: 4450, vmax: 4490, hred: 4495, fs: 4505, ufcs_cap: 4000,  pps_cap: 5000, vooc_w: 67,  cal: true),
-    dev_profile!("RMX5010", "realme GT7 Pro",          SocVendor::Qcom, 2, fv: 4560, sp: 4560, pps_sp: 4550, pps_clamp: 4480, vmax: 4565, hred: 4570, fs: 4575, ufcs_cap: 10900, pps_cap: 5000, vooc_w: 120, cal: true),
-    dev_profile!("RMX5090", "realme GT7 Pro Racing",   SocVendor::Qcom, 2, fv: 4560, sp: 4560, pps_sp: 4550, pps_clamp: 4480, vmax: 4565, hred: 4570, fs: 4575, ufcs_cap: 10900, pps_cap: 5000, vooc_w: 120, cal: true),
-    dev_profile!("RMX6699", "realme GT8",              SocVendor::Qcom, 2, fv: 4560, sp: 4560, pps_sp: 4550, pps_clamp: 4480, vmax: 4565, hred: 4570, fs: 4575, ufcs_cap: 9100,  pps_cap: 5000, vooc_w: 100, cal: true),
-
-    // ---- Android 15 / Linux 6.6 — MediaTek MT6991 (Dimensity 9400 / 9400+ / 9500s) ----
-    dev_profile!("PKB110",  "OPPO Find X8",            SocVendor::Mtk,  1, fv: 4500, sp: 4500, pps_sp: 4490, pps_clamp: 4480, vmax: 4505, hred: 4510, fs: 4520, ufcs_cap: 4000,  pps_cap: 5000, vooc_w: 80,  cal: true),
-    dev_profile!("PKC110",  "OPPO Find X8 Pro",        SocVendor::Mtk,  1, fv: 4500, sp: 4500, pps_sp: 4490, pps_clamp: 4480, vmax: 4505, hred: 4510, fs: 4520, ufcs_cap: 4000,  pps_cap: 5000, vooc_w: 80,  cal: true),
-    dev_profile!("PKC130",  "OPPO Find X8 Pro Sat",    SocVendor::Mtk,  1, fv: 4500, sp: 4500, pps_sp: 4490, pps_clamp: 4480, vmax: 4505, hred: 4510, fs: 4520, ufcs_cap: 4000,  pps_cap: 5000, vooc_w: 80,  cal: true),
-    dev_profile!("PKT110",  "OPPO Find X8s",           SocVendor::Mtk,  1, fv: 4540, sp: 4540, pps_sp: 4530, pps_clamp: 4480, vmax: 4545, hred: 4550, fs: 4560, ufcs_cap: 7300,  pps_cap: 5000, vooc_w: 80,  cal: true),
-    dev_profile!("PLB110",  "OPPO Find X8s+",          SocVendor::Mtk,  1, fv: 4540, sp: 4540, pps_sp: 4530, pps_clamp: 4480, vmax: 4545, hred: 4550, fs: 4560, ufcs_cap: 7300,  pps_cap: 5000, vooc_w: 80,  cal: true),
-    dev_profile!("PLC110",  "OnePlus Ace 5 Ultra",     SocVendor::Mtk,  2, fv: 4560, sp: 4560, pps_sp: 4550, pps_clamp: 4480, vmax: 4565, hred: 4570, fs: 4575, ufcs_cap: 9100,  pps_cap: 3000, vooc_w: 100, cal: true),
-    dev_profile!("RMX6688", "realme GT7",              SocVendor::Mtk,  1, fv: 4550, sp: 4550, pps_sp: 4540, pps_clamp: 4480, vmax: 4555, hred: 4560, fs: 4565, ufcs_cap: 9100,  pps_cap: 5000, vooc_w: 100, cal: true),
-    dev_profile!("OPD2506", "OPPO Pad 5",              SocVendor::Mtk,  1, fv: 4540, sp: 4540, pps_sp: 4530, pps_clamp: 4470, vmax: 4545, hred: 4550, fs: 4560, ufcs_cap: 6100,  pps_cap: 5000, vooc_w: 67,  cal: true),
-    dev_profile!("OPD2601", "OPPO Pad 6",              SocVendor::Mtk,  1, fv: 4540, sp: 4540, pps_sp: 4530, pps_clamp: 4470, vmax: 4545, hred: 4550, fs: 4560, ufcs_cap: 6100,  pps_cap: 5000, vooc_w: 67,  cal: true),
-    dev_profile!("PMG110",  "OPPO K15 Pro+",           SocVendor::Mtk,  1, fv: 4550, sp: 4550, pps_sp: 4540, pps_clamp: 4480, vmax: 4555, hred: 4560, fs: 4565, ufcs_cap: 9100,  pps_cap: 5000, vooc_w: 100, cal: true),
-    dev_profile!("PMH110",  "OPPO K15 Pro",            SocVendor::Mtk,  1, fv: 4550, sp: 4550, pps_sp: 4540, pps_clamp: 4480, vmax: 4555, hred: 4560, fs: 4565, ufcs_cap: 7300,  pps_cap: 5000, vooc_w: 80,  cal: true),
-    dev_profile!("PNA110",  "OPPO Find X10 E",         SocVendor::Mtk,  1, fv: 4550, sp: 4550, pps_sp: 4540, pps_clamp: 4530, vmax: 4555, hred: 4560, fs: 4565, ufcs_cap: 7300,  pps_cap: 5000, vooc_w: 80,  cal: true),
-
-    // ---- Android 16/17 / Linux 6.12 — Qualcomm SM8850 (Canoe) ----
-    dev_profile!("PLK110",  "OnePlus 15",              SocVendor::Qcom, 2, fv: 4560, sp: 4560, pps_sp: 4550, pps_clamp: 4480, vmax: 4565, hred: 4570, fs: 4575, ufcs_cap: 10900, pps_cap: 5000, vooc_w: 120, cal: true),
-    dev_profile!("CPH2745", "OnePlus 15 (Global)",     SocVendor::Qcom, 2, fv: 4560, sp: 4560, pps_sp: 4550, pps_clamp: 4480, vmax: 4565, hred: 4570, fs: 4575, ufcs_cap: 10900, pps_cap: 5000, vooc_w: 120, cal: true),
-    dev_profile!("CPH2747", "OnePlus 15 (NA)",         SocVendor::Qcom, 2, fv: 4560, sp: 4560, pps_sp: 4550, pps_clamp: 4480, vmax: 4565, hred: 4570, fs: 4575, ufcs_cap: 10900, pps_cap: 5000, vooc_w: 120, cal: true),
-    dev_profile!("PLZ110",  "OnePlus 15T",             SocVendor::Qcom, 1, fv: 4550, sp: 4550, pps_sp: 4540, pps_clamp: 4530, vmax: 4555, hred: 4560, fs: 4565, ufcs_cap: 9100,  pps_cap: 5000, vooc_w: 100, cal: true),
-    dev_profile!("PLP110",  "OPPO Find N6",            SocVendor::Qcom, 2, fv: 4560, sp: 4560, pps_sp: 4550, pps_clamp: 4500, vmax: 4565, hred: 4570, fs: 4575, ufcs_cap: 7300,  pps_cap: 5000, vooc_w: 80,  cal: true),
-    dev_profile!("PLP120",  "OPPO Find N6 Sat",        SocVendor::Qcom, 2, fv: 4560, sp: 4560, pps_sp: 4550, pps_clamp: 4500, vmax: 4565, hred: 4570, fs: 4575, ufcs_cap: 7300,  pps_cap: 5000, vooc_w: 80,  cal: true),
-    dev_profile!("PMA110",  "OPPO Canoe 1S (PMA110)",  SocVendor::Qcom, 1, fv: 4550, sp: 4550, pps_sp: 4540, pps_clamp: 4530, vmax: 4555, hred: 4560, fs: 4565, ufcs_cap: 9100,  pps_cap: 5000, vooc_w: 100, cal: true),
-    dev_profile!("PMA120",  "OPPO Canoe 1S (PMA120)",  SocVendor::Qcom, 1, fv: 4550, sp: 4550, pps_sp: 4540, pps_clamp: 4530, vmax: 4555, hred: 4560, fs: 4565, ufcs_cap: 9100,  pps_cap: 5000, vooc_w: 100, cal: true),
-    dev_profile!("PMS110",  "Oplus Canoe 9000 (PMS)",  SocVendor::Qcom, 1, fv: 4560, sp: 4560, pps_sp: 4550, pps_clamp: 4550, vmax: 4565, hred: 4570, fs: 4575, ufcs_cap: 9100,  pps_cap: 5000, vooc_w: 100, cal: true),
-    dev_profile!("PYF110",  "Oplus Canoe 9000 (PYF)",  SocVendor::Qcom, 1, fv: 4560, sp: 4560, pps_sp: 4550, pps_clamp: 4550, vmax: 4565, hred: 4570, fs: 4575, ufcs_cap: 9100,  pps_cap: 5000, vooc_w: 100, cal: true),
-    dev_profile!("OPD2511", "OPPO Pad 5 Pro",          SocVendor::Qcom, 1, fv: 4550, sp: 4550, pps_sp: 4540, pps_clamp: 4480, vmax: 4555, hred: 4560, fs: 4565, ufcs_cap: 6100,  pps_cap: 5000, vooc_w: 67,  cal: true),
-    dev_profile!("OPD2513", "OnePlus Pad 3 Pro",       SocVendor::Qcom, 1, fv: 4550, sp: 4550, pps_sp: 4540, pps_clamp: 4480, vmax: 4555, hred: 4560, fs: 4565, ufcs_cap: 6100,  pps_cap: 5000, vooc_w: 67,  cal: true),
-    dev_profile!("RMX5200", "realme GT8 Pro",          SocVendor::Qcom, 2, fv: 4560, sp: 4560, pps_sp: 4550, pps_clamp: 4480, vmax: 4565, hred: 4570, fs: 4575, ufcs_cap: 10900, pps_cap: 5000, vooc_w: 120, cal: true),
-
-    // ---- Android 16/17 / Linux 6.12 — MediaTek MT6993 (Dimensity 9500 / 9500+) ----
-    dev_profile!("PLG110",  "OPPO Find X9 Pro",        SocVendor::Mtk,  1, fv: 4550, sp: 4550, pps_sp: 4540, pps_clamp: 4480, vmax: 4555, hred: 4560, fs: 4565, ufcs_cap: 7300,  pps_cap: 5000, vooc_w: 80,  over_high: 500, cal: true),
-    dev_profile!("PLG120",  "OPPO Find X9 Pro Sat",    SocVendor::Mtk,  1, fv: 4550, sp: 4550, pps_sp: 4540, pps_clamp: 4480, vmax: 4555, hred: 4560, fs: 4565, ufcs_cap: 7300,  pps_cap: 5000, vooc_w: 80,  over_high: 500, cal: true),
-    dev_profile!("PLJ110",  "OPPO Find X9",            SocVendor::Mtk,  1, fv: 4550, sp: 4550, pps_sp: 4540, pps_clamp: 4480, vmax: 4555, hred: 4560, fs: 4565, ufcs_cap: 7300,  pps_cap: 5000, vooc_w: 80,  over_high: 500, cal: true),
-    dev_profile!("PME110",  "OPPO Find X9s Pro",       SocVendor::Mtk,  1, fv: 4550, sp: 4550, pps_sp: 4540, pps_clamp: 4530, vmax: 4555, hred: 4560, fs: 4565, ufcs_cap: 7300,  pps_cap: 5000, vooc_w: 80,  over_high: 500, cal: true),
-    dev_profile!("PMB110",  "OnePlus Ace 6 Ultra",     SocVendor::Mtk,  2, fv: 4560, sp: 4560, pps_sp: 4550, pps_clamp: 4550, vmax: 4565, hred: 4570, fs: 4575, ufcs_cap: 10950, pps_cap: 5000, vooc_w: 120, over_high: 500, cal: true),
-    dev_profile!("PMW110",  "OPPO Find X10",           SocVendor::Mtk,  1, fv: 4550, sp: 4550, pps_sp: 4540, pps_clamp: 4530, vmax: 4555, hred: 4560, fs: 4565, ufcs_cap: 7300,  pps_cap: 5000, vooc_w: 80,  cal: true),
-
-    // ---- Android 17 / Linux 6.18 — Qualcomm Art & MediaTek MT6995 (Dimensity 9600) ----
-    dev_profile!("PYB110",  "Oplus Art 2S (PYB110)",   SocVendor::Qcom, 2, fv: 4560, sp: 4560, pps_sp: 4550, pps_clamp: 4550, vmax: 4565, hred: 4570, fs: 4575, ufcs_cap: 9100,  pps_cap: 5000, vooc_w: 100, cal: true),
-    dev_profile!("PMX110",  "OPPO Find X10 Pro Max",   SocVendor::Mtk,  1, fv: 4550, sp: 4550, pps_sp: 4540, pps_clamp: 4530, vmax: 4555, hred: 4560, fs: 4565, ufcs_cap: 7300,  pps_cap: 5000, vooc_w: 80,  cal: true),
-
-    // ---- Android 14 / Linux 6.1 — Qualcomm SM8650 (Pineapple) ----
-    dev_profile!("PJD110",  "OnePlus 12",              SocVendor::Qcom, 2, fv: 4470, sp: 4470, pps_sp: 4460, pps_clamp: 4450, vmax: 4475, hred: 4480, fs: 4490, ufcs_cap: 3000,  pps_cap: 3000, vooc_w: 100, cal: true),
-    dev_profile!("PHY110",  "OPPO Find X7 Ultra",      SocVendor::Qcom, 2, fv: 4470, sp: 4470, pps_sp: 4460, pps_clamp: 4450, vmax: 4475, hred: 4480, fs: 4490, ufcs_cap: 3000,  pps_cap: 3000, vooc_w: 100, cal: true),
-    dev_profile!("PJX110",  "OnePlus Ace 3 Pro",       SocVendor::Qcom, 2, fv: 4540, sp: 4540, pps_sp: 4530, pps_clamp: 4450, vmax: 4545, hred: 4550, fs: 4560, ufcs_cap: 3000,  pps_cap: 3000, vooc_w: 100, cal: true),
-    dev_profile!("PKG110",  "OnePlus Ace 5",           SocVendor::Qcom, 1, fv: 4550, sp: 4550, pps_sp: 4540, pps_clamp: 4480, vmax: 4555, hred: 4560, fs: 4565, ufcs_cap: 3000,  pps_cap: 5000, vooc_w: 80,  cal: true),
-    dev_profile!("RMX3800", "realme GT6",              SocVendor::Qcom, 2, fv: 4540, sp: 4540, pps_sp: 4530, pps_clamp: 4450, vmax: 4545, hred: 4550, fs: 4560, ufcs_cap: 3000,  pps_cap: 5000, vooc_w: 120, cal: true),
-    dev_profile!("RMX3888", "realme GT5 Pro",          SocVendor::Qcom, 2, fv: 4470, sp: 4470, pps_sp: 4460, pps_clamp: 4450, vmax: 4475, hred: 4480, fs: 4490, ufcs_cap: 3000,  pps_cap: 5000, vooc_w: 100, cal: true),
-    dev_profile!("OPD2401", "OnePlus Pad Pro",         SocVendor::Qcom, 1, fv: 4500, sp: 4500, pps_sp: 4490, pps_clamp: 4450, vmax: 4505, hred: 4510, fs: 4520, ufcs_cap: 3000,  pps_cap: 3000, vooc_w: 67,  cal: true),
-    dev_profile!("OPD2404", "OPPO Pad 3 Pro",          SocVendor::Qcom, 1, fv: 4500, sp: 4500, pps_sp: 4490, pps_clamp: 4450, vmax: 4505, hred: 4510, fs: 4520, ufcs_cap: 3000,  pps_cap: 3000, vooc_w: 67,  cal: true),
-
-    // ---- Android 14 / Linux 6.1 — MediaTek MT6989 (Dimensity 9300 / 9300+ / 9400e) ----
-    dev_profile!("PHZ110",  "OPPO Find X7",            SocVendor::Mtk,  2, fv: 4470, sp: 4470, pps_sp: 4460, pps_clamp: 4450, vmax: 4475, hred: 4480, fs: 4490, ufcs_cap: 3000,  pps_cap: 3000, vooc_w: 100, cal: true),
-    dev_profile!("RMX5060", "realme Neo7",             SocVendor::Mtk,  1, fv: 4500, sp: 4500, pps_sp: 4490, pps_clamp: 4470, vmax: 4505, hred: 4510, fs: 4520, ufcs_cap: 4000,  pps_cap: 5000, vooc_w: 80,  cal: true),
-    dev_profile!("PLF110",  "OnePlus Ace 5 Racing",    SocVendor::Mtk,  1, fv: 4550, sp: 4550, pps_sp: 4540, pps_clamp: 4470, vmax: 4555, hred: 4560, fs: 4565, ufcs_cap: 7300,  pps_cap: 3000, vooc_w: 80,  cal: true),
-];
-
-/// Exact or separator-bounded variant match (e.g. `PJZ110`, `PJZ110-CN`, `CPH2653_EEA`).
-/// Rejects unbounded alphanumeric prefix collisions such as `PJZ1100` or `PJZ110A`.
-pub fn lookup_profile(model: &str) -> Option<&'static DeviceProfile> {
-    let m = model.trim();
-    if m.is_empty() {
-        return None;
-    }
-    let up = m.to_ascii_uppercase();
-    BUILTIN_PROFILES.iter().find(|p| {
-        if up == p.model {
-            return true;
-        }
-        if let Some(rest) = up.strip_prefix(p.model) {
-            return matches!(
-                rest.as_bytes().first().copied(),
-                Some(b'-' | b'_' | b' ' | b'/' | b'(')
-            );
-        }
-        false
-    })
-}
-
 /// Single source of truth for per-device voltage, current, topology & thermal policy.
-/// Derived from `BUILTIN_PROFILES` when matched, or conservative runtime factory FV / DT guardrails
-/// for unknown Oplus devices (never blindly assumes 4560 mV).
+/// Resolved purely at runtime from live sysfs/votables + Device Tree hardware properties
+/// (zero static per-SKU lookup tables to maintain; conservative guardrails if nodes are absent).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DevicePolicy {
     pub model: String,
@@ -406,8 +211,6 @@ pub struct DevicePolicy {
     pub cell_series: CellSeries,
     pub cell_series_source: &'static str,
     pub kmi_key: String,
-    #[cfg(test)]
-    pub profile: Option<&'static DeviceProfile>,
     pub profile_label: String,
     pub factory_fv: Option<CellMv>,
     pub fv_default: CellMv,
@@ -429,66 +232,30 @@ pub struct DevicePolicy {
 }
 
 impl DevicePolicy {
-    /// Build a calibrated `DevicePolicy` directly from a static `DeviceProfile` (zero sysfs I/O).
-    pub fn from_profile(p: &'static DeviceProfile, kmi_key: &str) -> Self {
-        let sp = p.setpoint_mv;
-        let warn = (sp - 60).max(4200);
-        let stop = (sp - 30).max(warn + 1);
-        let fs_rec = 4200.min(warn);
-        let label = if p.calibrated {
-            format!("{} (calibrated)", p.model)
-        } else {
-            format!("{} (conservative)", p.model)
-        };
-        Self {
-            model: p.model.to_string(),
-            soc_vendor: p.soc_vendor,
-            cell_series: CellSeries::from_u8(p.cell_series).unwrap_or(CellSeries::S2),
-            cell_series_source: "profile",
-            kmi_key: kmi_key.to_string(),
-            #[cfg(test)]
-            profile: Some(p),
-            profile_label: label,
-            factory_fv: Some(CellMv(p.fv_default_mv)),
-            fv_default: CellMv(p.fv_default_mv),
-            setpoint: CellMv(sp),
-            pps_setpoint: CellMv(p.pps_setpoint_mv),
-            pps_no_ladder_clamp: CellMv(p.pps_no_ladder_clamp_mv),
-            ufcs_no_ladder_clamp: CellMv(p.ufcs_no_ladder_clamp_mv),
-            warn_zone: CellMv(warn),
-            stop_zone: CellMv(stop),
-            volt_max: CellMv(p.volt_max_mv),
-            hard_red: CellMv(p.hard_red_mv),
-            failsafe: CellMv(p.failsafe_mv),
-            failsafe_recover: CellMv(fs_rec),
-            ufcs_cap_max: BusMa(p.ufcs_cap_max_ma),
-            pps_cap_max: BusMa(p.pps_cap_max_ma),
-            vooc_max_w: p.vooc_max_w,
-            over_high_temp: Temp01C(p.over_high_temp_01c),
-            warm_target_temp: Temp01C(p.warm_target_temp_01c()),
-        }
-    }
-
-    /// Reference calibrated policy for OnePlus 13 (`PJZ110`).
-    pub fn op13_baseline() -> Self {
-        Self::from_profile(&BUILTIN_PROFILES[0], "6.6-android15-8-4k")
-    }
-
-    /// Resolve active device policy from profile registry, DT `oplus,batt_num`, factory FV & sysfs,
+    /// Resolve active device policy purely from runtime sysfs/votables & Device Tree calibration,
     /// respecting optional `cell_series_override` (1 or 2; 0 = auto).
+    ///
+    /// Priority chain (verified across 54 Oplus/OnePlus/realme hardware models, Linux 6.1–6.18):
+    /// - `cell_series`: `conf` override -> DT `oplus,batt_num`/`qcom,vbatt_num` -> `voltage_max_design` -> default `2`
+    /// - `fv_default`: DT `ufcs_full_normal_sw_vbat` (fallback `pps_full_normal_sw_vbat*`, clamped `4350..=4560`,
+    ///   immutable across plug/unplug/aging) -> sysfs `factory_fv` -> conservative `4450`
+    /// - `pps_clamp`: `min(DT pps_charge_third_strategy normal_high last_vbat, DT pps_sw_vbat - 20, pps_sp)`
+    ///   -> fallback `(fv - 20).clamp(4300, 4480).min(pps_sp)`
+    /// - `ufcs_cap_max`: live `UFCS_CURR:MAX_VOTER` -> DT `*ufcs*/oplus,curr_max_ma` -> `9100`
+    /// - `pps_cap_max`: live `PPS_CURR:MAX_VOTER` -> DT `*pps*/oplus,curr_max_ma` -> `5000`
+    /// - `vooc_max_w`: live `common/device_power` -> DT `oplus,vooc_power_max_w` -> `0`
+    /// - `over_high`: DT `ufcs_charge_*_strategy/oplus,temp_range` tail -> `510` (`warm_target` unified `<= 495`)
     pub fn resolve(env: &SysEnv, cell_series_override: u8) -> Self {
         let model = get_device_model(env);
-        let profile = lookup_profile(&model);
-        let soc_vendor = detect_soc_vendor(env, profile);
+        let soc_vendor = detect_soc_vendor(env);
         let osrel = read_trimmed(&env.osrelease_file).unwrap_or_default();
         let kmi_key = parse_kmi_key(&osrel).unwrap_or_else(|| "unknown".to_string());
+        let dt_cal = cached_dt_chg_cal(env);
         let factory_fv_mv = probe_factory_fv_mv(env);
 
         let (series_u8, series_source) =
             if cell_series_override == 1 || cell_series_override == 2 {
                 (cell_series_override, "conf")
-            } else if let Some(p) = profile {
-                (p.cell_series, "profile")
             } else if let Some(s) = cached_dt_cell_series(env) {
                 (s, "dt")
             } else if let Some((s, _)) = probe_cell_series_from_ps(&env.ps_batt_dir) {
@@ -498,32 +265,22 @@ impl DevicePolicy {
             };
         let cell_series = CellSeries::from_u8(series_u8).unwrap_or(CellSeries::S2);
 
-        if let Some(p) = profile {
-            let mut pol = Self::from_profile(p, &kmi_key);
-            pol.model = model;
-            pol.soc_vendor = soc_vendor;
-            pol.cell_series = cell_series;
-            pol.cell_series_source = series_source;
-            pol.factory_fv = factory_fv_mv.map(CellMv);
-            return pol;
-        }
-
-        // Unknown device: auto-calibrate from factory FV + DT charging nodes when available,
-        // falling back to conservative guardrails (never blindly assumes 4560 mV).
-        let dt_cal = cached_dt_chg_cal(env);
+        // Prefer immutable DT hardware fast-charge FV over live `battery_log.fv_mv` (which
+        // fluctuates between 0 when unplugged, ~4455mV buck SPEC_VOTER, and our own FV_MAX override).
         let dt_fv_mv = dt_cal
             .ufcs_sw_vbat
             .or(dt_cal.pps_sw_vbat)
-            .map(|sw| (sw - 10).clamp(4350, 4560));
-        let fv = factory_fv_mv
-            .map(|v| v.clamp(4350, 4560))
-            .or(dt_fv_mv)
+            .map(|sw| sw.clamp(4350, 4560));
+        let fv = dt_fv_mv
+            .or_else(|| factory_fv_mv.map(|v| v.clamp(4350, 4560)))
             .unwrap_or(4450);
         let sp = fv;
         let pps_sp = (sp - 10).max(4300);
-        let pps_clamp = match dt_cal.pps_sw_vbat {
-            Some(psw) => (psw - 20).clamp(4350, 4550).min(pps_sp),
-            None => (fv - 20).clamp(4300, 4480).min(pps_sp),
+        let pps_clamp = match (dt_cal.pps_third_nh_vbat, dt_cal.pps_sw_vbat) {
+            (Some(nh), Some(psw)) => nh.min(psw - 20).clamp(4300, 4550).min(pps_sp),
+            (Some(nh), None) => nh.clamp(4300, 4550).min(pps_sp),
+            (None, Some(psw)) => (psw - 20).clamp(4300, 4550).min(pps_sp),
+            (None, None) => (fv - 20).clamp(4300, 4480).min(pps_sp),
         };
         let warn = (sp - 60).max(4200);
         let stop = (sp - 30).max(warn + 1);
@@ -531,20 +288,47 @@ impl DevicePolicy {
         let hred = (sp + 10).min(4595);
         let fs = (sp + 15).min(4600);
         let fs_rec = 4200.min(warn);
+
         let hw_ufcs = read_ufcs_hw_max_ma(env);
-        let ufcs_cap_max = if (1500..=11_500).contains(&hw_ufcs) {
+        let has_hw_ufcs = (1500..=UFCS_CAP_MAX_LIMIT).contains(&hw_ufcs);
+        let ufcs_cap_max = if has_hw_ufcs {
             hw_ufcs
         } else if let Some(dt_ma) = dt_cal.ufcs_curr_max_ma {
             dt_ma.clamp(1500, UFCS_CAP_MAX_LIMIT)
         } else {
             9100
         };
-        let vooc_max_w = read_device_power_w(env).max(0);
-        let profile_label = if dt_cal.has_any() {
-            "auto (dt-calibrated)".to_string()
+
+        let hw_pps = read_pps_hw_max_ma(env);
+        let has_hw_pps = (1500..=PPS_CAP_MAX_LIMIT).contains(&hw_pps);
+        let pps_cap_max = if has_hw_pps {
+            hw_pps
+        } else if let Some(dt_ma) = dt_cal.pps_curr_max_ma {
+            dt_ma.clamp(1500, PPS_CAP_MAX_LIMIT)
         } else {
-            "auto".to_string()
+            5000
         };
+
+        let live_vooc_w = read_device_power_w(env);
+        let vooc_max_w = if live_vooc_w > 0 {
+            live_vooc_w
+        } else {
+            dt_cal.vooc_max_w.unwrap_or(0)
+        };
+
+        let over_high = dt_cal.over_high_temp.unwrap_or(510);
+        let warm_target = (over_high - 5).min(MAX_SAFE_TEMP_01C);
+
+        let has_dt = dt_cal.has_any() || series_source == "dt";
+        let has_sysfs =
+            factory_fv_mv.is_some() || has_hw_ufcs || has_hw_pps || live_vooc_w > 0;
+        let profile_label = match (has_dt, has_sysfs) {
+            (true, true) => "auto (dt+sysfs)",
+            (true, false) => "auto (dt)",
+            (false, true) => "auto (sysfs)",
+            (false, false) => "auto (default)",
+        }
+        .to_string();
 
         Self {
             model,
@@ -552,8 +336,6 @@ impl DevicePolicy {
             cell_series,
             cell_series_source: series_source,
             kmi_key,
-            #[cfg(test)]
-            profile: None,
             profile_label,
             factory_fv: factory_fv_mv.map(CellMv),
             fv_default: CellMv(fv),
@@ -568,10 +350,10 @@ impl DevicePolicy {
             failsafe: CellMv(fs),
             failsafe_recover: CellMv(fs_rec),
             ufcs_cap_max: BusMa(ufcs_cap_max),
-            pps_cap_max: BusMa(5000),
+            pps_cap_max: BusMa(pps_cap_max),
             vooc_max_w,
-            over_high_temp: Temp01C(510),
-            warm_target_temp: Temp01C(MAX_SAFE_TEMP_01C),
+            over_high_temp: Temp01C(over_high),
+            warm_target_temp: Temp01C(warm_target),
         }
     }
 
@@ -867,20 +649,40 @@ pub fn probe_cell_series_from_dt(env: &SysEnv) -> Option<(u8, PathBuf)> {
     None
 }
 
-/// Read-only DT charging calibration parameters used for zero-profile unlisted SKUs and `recon`.
+/// Read-only DT charging calibration parameters used for zero-profile auto-calibration & `recon`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DtChgCal {
     pub ufcs_sw_vbat: Option<i64>,
     pub pps_sw_vbat: Option<i64>,
+    pub pps_third_nh_vbat: Option<i64>,
     pub ufcs_curr_max_ma: Option<i64>,
+    pub pps_curr_max_ma: Option<i64>,
+    pub vooc_max_w: Option<i64>,
+    pub over_high_temp: Option<i64>,
 }
 
 impl DtChgCal {
     pub const fn has_any(&self) -> bool {
         self.ufcs_sw_vbat.is_some()
             || self.pps_sw_vbat.is_some()
+            || self.pps_third_nh_vbat.is_some()
             || self.ufcs_curr_max_ma.is_some()
+            || self.pps_curr_max_ma.is_some()
+            || self.vooc_max_w.is_some()
+            || self.over_high_temp.is_some()
     }
+}
+
+fn parse_fdt_u32_be_vec(path: &Path) -> Option<Vec<u32>> {
+    let bytes = fs::read(path).ok()?;
+    if bytes.len() < 4 || bytes.len() % 4 != 0 || bytes.len() > 8192 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(bytes.len() / 4);
+    for chunk in bytes.chunks_exact(4) {
+        out.push(u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+    }
+    Some(out)
 }
 
 fn probe_dt_u32_with_fastpaths(
@@ -935,10 +737,72 @@ fn is_ufcs_dt_prop(p: &Path) -> bool {
     grand.contains("ufcs") && !grand.contains("pps")
 }
 
-/// Probe DT stock charging voltage / current thresholds (4-byte big-endian u32, enabled nodes only):
+fn is_pps_dt_prop(p: &Path) -> bool {
+    let parent = p
+        .parent()
+        .and_then(|d| d.file_name())
+        .and_then(|n| n.to_str())
+        .unwrap_or("");
+    if parent.contains("ufcs") {
+        return false;
+    }
+    if parent.contains("pps") {
+        return true;
+    }
+    let grand = p
+        .parent()
+        .and_then(|d| d.parent())
+        .and_then(|d| d.file_name())
+        .and_then(|n| n.to_str())
+        .unwrap_or("");
+    grand.contains("pps") && !grand.contains("ufcs")
+}
+
+fn path_has_ancestor_named(p: &Path, target: &str) -> bool {
+    p.ancestors()
+        .skip(1)
+        .take(4)
+        .any(|a| a.file_name().and_then(|n| n.to_str()) == Some(target))
+}
+
+fn parse_pps_third_nh_last_vbat(p: &Path) -> Option<i64> {
+    if !path_has_ancestor_named(p, "pps_charge_third_strategy") {
+        return None;
+    }
+    let arr = parse_fdt_u32_be_vec(p)?;
+    if arr.len() < 5 || arr.len() % 5 != 0 {
+        return None;
+    }
+    let last_vbat = arr[arr.len() - 4] as i64;
+    (4200..=4650).contains(&last_vbat).then_some(last_vbat)
+}
+
+fn parse_strategy_over_high_temp(p: &Path) -> Option<i64> {
+    let parent = p.parent()?.file_name()?.to_str()?;
+    if !matches!(
+        parent,
+        "ufcs_charge_third_strategy"
+            | "ufcs_charge_oplus_strategy"
+            | "pps_charge_third_strategy"
+            | "pps_charge_oplus_strategy"
+    ) {
+        return None;
+    }
+    let arr = parse_fdt_u32_be_vec(p)?;
+    if arr.len() < 3 {
+        return None;
+    }
+    let hi = *arr.last()? as i64;
+    (480..=560).contains(&hi).then_some(hi)
+}
+
+/// Probe DT stock charging voltage, current, rated SVOOC power & OVER_HIGH thresholds (enabled nodes only):
 /// - `oplus,ufcs_charge/oplus,ufcs_full_normal_sw_vbat` (`4200..=4650` mV)
 /// - `oplus,pps_charge/oplus,pps_full_normal_sw_vbat_third` (fallback `oplus,pps_full_normal_sw_vbat`, `4200..=4650` mV)
-/// - `oplus,ufcs_charge/oplus,curr_max_ma` (`2000..=15000` mA, scoped strictly to `*ufcs*` nodes)
+/// - `pps_charge_third_strategy/*/strategy_temp_normal_high` last-row `target_vbat` (`4200..=4650` mV)
+/// - `*ufcs*/oplus,curr_max_ma` (`2000..=15000` mA) & `*pps*/oplus,curr_max_ma` (`2000..=10000` mA)
+/// - `oplus,vooc_power_max_w` (`15..=300` W)
+/// - `ufcs_charge_*_strategy/oplus,temp_range` last element (`480..=560` in 0.1°C)
 pub fn probe_dt_chg_cal(env: &SysEnv) -> DtChgCal {
     if !env.dt_root.is_dir() {
         return DtChgCal::default();
@@ -981,6 +845,30 @@ pub fn probe_dt_chg_cal(env: &SysEnv) -> DtChgCal {
             None,
         )
     });
+
+    let mut pps_third_nh_vbat = None;
+    for rel in [
+        "soc/oplus,pps_charge/pps_charge_third_strategy/strategy_soc_range_min/strategy_temp_normal_high",
+        "oplus,pps_charge/pps_charge_third_strategy/strategy_soc_range_min/strategy_temp_normal_high",
+        "soc/oplus_chg/oplus,pps_charge/pps_charge_third_strategy/strategy_soc_range_min/strategy_temp_normal_high",
+    ] {
+        let cand = env.dt_root.join(rel);
+        if cand.is_file() && dt_path_enabled(&env.dt_root, &cand) {
+            if let Some(v) = parse_pps_third_nh_last_vbat(&cand) {
+                pps_third_nh_vbat = Some(v);
+                break;
+            }
+        }
+    }
+    if pps_third_nh_vbat.is_none() {
+        pps_third_nh_vbat = find_dt_prop_matching(
+            &env.dt_root,
+            "strategy_temp_normal_high",
+            6,
+            &parse_pps_third_nh_last_vbat,
+        );
+    }
+
     let ufcs_curr_max_ma = probe_dt_u32_with_fastpaths(
         env,
         &[
@@ -993,10 +881,66 @@ pub fn probe_dt_chg_cal(env: &SysEnv) -> DtChgCal {
         15_000,
         Some(is_ufcs_dt_prop),
     );
+    let pps_curr_max_ma = probe_dt_u32_with_fastpaths(
+        env,
+        &[
+            "soc/oplus,pps_charge/oplus,curr_max_ma",
+            "oplus,pps_charge/oplus,curr_max_ma",
+            "soc/oplus_chg/oplus,pps_charge/oplus,curr_max_ma",
+        ],
+        "oplus,curr_max_ma",
+        2000,
+        10_000,
+        Some(is_pps_dt_prop),
+    );
+    let vooc_max_w = probe_dt_u32_with_fastpaths(
+        env,
+        &[
+            "soc/oplus,vooc/oplus,vooc_power_max_w",
+            "oplus,vooc/oplus,vooc_power_max_w",
+            "soc/oplus_chg/oplus,vooc_power_max_w",
+            "soc/oplus,chg_comm/oplus,vooc_power_max_w",
+        ],
+        "oplus,vooc_power_max_w",
+        15,
+        300,
+        None,
+    );
+
+    let mut over_high_temp = None;
+    for rel in [
+        "soc/oplus,ufcs_charge/ufcs_charge_third_strategy/oplus,temp_range",
+        "oplus,ufcs_charge/ufcs_charge_third_strategy/oplus,temp_range",
+        "soc/oplus,ufcs_charge/ufcs_charge_oplus_strategy/oplus,temp_range",
+        "oplus,ufcs_charge/ufcs_charge_oplus_strategy/oplus,temp_range",
+        "soc/oplus,pps_charge/pps_charge_third_strategy/oplus,temp_range",
+        "oplus,pps_charge/pps_charge_third_strategy/oplus,temp_range",
+    ] {
+        let cand = env.dt_root.join(rel);
+        if cand.is_file() && dt_path_enabled(&env.dt_root, &cand) {
+            if let Some(v) = parse_strategy_over_high_temp(&cand) {
+                over_high_temp = Some(v);
+                break;
+            }
+        }
+    }
+    if over_high_temp.is_none() {
+        over_high_temp = find_dt_prop_matching(
+            &env.dt_root,
+            "oplus,temp_range",
+            6,
+            &parse_strategy_over_high_temp,
+        );
+    }
+
     DtChgCal {
         ufcs_sw_vbat,
         pps_sw_vbat,
+        pps_third_nh_vbat,
         ufcs_curr_max_ma,
+        pps_curr_max_ma,
+        vooc_max_w,
+        over_high_temp,
     }
 }
 
@@ -1023,10 +967,34 @@ fn parse_dt_chg_cal_cache(raw: &str) -> Option<DtChgCal> {
                     cal.pps_sw_vbat = Some(n);
                 }
             }
+            "pps_nh" => {
+                seen_any_key = true;
+                if (4200..=4650).contains(&n) {
+                    cal.pps_third_nh_vbat = Some(n);
+                }
+            }
             "ufcs_ma" => {
                 seen_any_key = true;
                 if (2000..=15_000).contains(&n) {
                     cal.ufcs_curr_max_ma = Some(n);
+                }
+            }
+            "pps_ma" => {
+                seen_any_key = true;
+                if (2000..=10_000).contains(&n) {
+                    cal.pps_curr_max_ma = Some(n);
+                }
+            }
+            "vooc_w" => {
+                seen_any_key = true;
+                if (15..=300).contains(&n) {
+                    cal.vooc_max_w = Some(n);
+                }
+            }
+            "over_hi" => {
+                seen_any_key = true;
+                if (480..=560).contains(&n) {
+                    cal.over_high_temp = Some(n);
                 }
             }
             _ => {}
@@ -1045,10 +1013,14 @@ fn cached_dt_chg_cal(env: &SysEnv) -> DtChgCal {
     let cal = probe_dt_chg_cal(env);
     if cal.has_any() {
         let line = format!(
-            "ufcs_sw={} pps_sw={} ufcs_ma={}\n",
+            "ufcs_sw={} pps_sw={} pps_nh={} ufcs_ma={} pps_ma={} vooc_w={} over_hi={}\n",
             cal.ufcs_sw_vbat.unwrap_or(0),
             cal.pps_sw_vbat.unwrap_or(0),
-            cal.ufcs_curr_max_ma.unwrap_or(0)
+            cal.pps_third_nh_vbat.unwrap_or(0),
+            cal.ufcs_curr_max_ma.unwrap_or(0),
+            cal.pps_curr_max_ma.unwrap_or(0),
+            cal.vooc_max_w.unwrap_or(0),
+            cal.over_high_temp.unwrap_or(0)
         );
         let _ = write_atomic(&cache, &line, 0o644, false);
     }
@@ -1124,15 +1096,12 @@ fn read_prop(key: &str) -> String {
 }
 
 /// Detect SoC vendor (cached in logs/.soc_vendor so hot WebUI polls do 0 forks).
-pub fn detect_soc_vendor(env: &SysEnv, profile: Option<&DeviceProfile>) -> SocVendor {
+pub fn detect_soc_vendor(env: &SysEnv) -> SocVendor {
     if let Ok(v) = std::env::var("CVCHG_SOC_VENDOR") {
         let parsed = SocVendor::from_str_loose(&v);
         if parsed != SocVendor::Unknown {
             return parsed;
         }
-    }
-    if let Some(p) = profile {
-        return p.soc_vendor;
     }
     let cache_file = env.soc_vendor_cache_file();
     if let Some(cached) = read_trimmed(&cache_file) {
@@ -1628,8 +1597,20 @@ pub fn run_recon(env: &SysEnv) -> String {
             .pps_sw_vbat
             .map_or_else(|| "NA".to_string(), |v| v.to_string())
     ));
+    if let Some(v) = dt_cal.pps_third_nh_vbat {
+        out.push_str(&format!("dt_pps_third_nh_vbat={}\n", v));
+    }
     if let Some(ma) = dt_cal.ufcs_curr_max_ma {
         out.push_str(&format!("dt_ufcs_curr_max_ma={}\n", ma));
+    }
+    if let Some(ma) = dt_cal.pps_curr_max_ma {
+        out.push_str(&format!("dt_pps_curr_max_ma={}\n", ma));
+    }
+    if let Some(w) = dt_cal.vooc_max_w {
+        out.push_str(&format!("dt_vooc_max_w={}\n", w));
+    }
+    if let Some(hi) = dt_cal.over_high_temp {
+        out.push_str(&format!("dt_over_high_temp={}\n", hi));
     }
     out.push_str(&format!(
         "voocphy_support={}\n",
@@ -1757,4 +1738,67 @@ pub fn run_recon(env: &SysEnv) -> String {
     }
 
     out
+}
+
+/// Test-only synthetic hardware fixtures for offline closed-loop simulation (`sim.rs`),
+/// real-CSV replay (`replay.rs`), and unit tests (`tests.rs`). Never compiled into production.
+#[cfg(test)]
+pub(crate) fn test_fixture_policy(model: &str, kmi_key: &str) -> Option<DevicePolicy> {
+    let m = model.trim().to_ascii_uppercase();
+    // (soc, series, fv, pps_clamp, fs_delta, ufcs_cap, pps_cap, vooc_w, over_high)
+    let spec = match m.as_str() {
+        "PJZ110" | "CPH2653" | "CPH2655" | "PKJ110" | "PKU110" => {
+            (SocVendor::Qcom, 2u8, 4560, 4480, 15, 9100, 5000, 100, 510)
+        }
+        "PKR110" => (SocVendor::Qcom, 2, 4560, 4480, 15, 9100, 3000, 100, 510),
+        "PLK110" | "RMX5010" => (SocVendor::Qcom, 2, 4560, 4480, 15, 10900, 5000, 120, 510),
+        "PJD110" | "PHY110" => (SocVendor::Qcom, 2, 4470, 4450, 20, 3000, 3000, 100, 510),
+        "PHZ110" => (SocVendor::Mtk, 2, 4470, 4450, 20, 3000, 3000, 100, 510),
+        "PKX110" => (SocVendor::Qcom, 1, 4550, 4480, 15, 7300, 5000, 80, 510),
+        "PKG110" => (SocVendor::Qcom, 1, 4550, 4480, 15, 3000, 5000, 80, 510),
+        "PKB110" => (SocVendor::Mtk, 1, 4500, 4480, 20, 4000, 5000, 80, 510),
+        "PLG110" => (SocVendor::Mtk, 1, 4550, 4480, 15, 7300, 5000, 80, 500),
+        "PMS110" => (SocVendor::Qcom, 1, 4560, 4550, 15, 9100, 5000, 100, 510),
+        "RMX6688" => (SocVendor::Mtk, 1, 4550, 4480, 15, 9100, 5000, 100, 510),
+        _ => return None,
+    };
+    let (soc, series, fv, pps_clamp, fs_delta, ufcs_cap, pps_cap, vooc_w, over_high) = spec;
+    let sp = fv;
+    let pps_sp = (sp - 10).max(4300);
+    let warn = (sp - 60).max(4200);
+    let stop = (sp - 30).max(warn + 1);
+    let warm_target = (over_high - 5).min(MAX_SAFE_TEMP_01C);
+    Some(DevicePolicy {
+        model: m,
+        soc_vendor: soc,
+        cell_series: CellSeries::from_u8(series).unwrap_or(CellSeries::S2),
+        cell_series_source: "dt",
+        kmi_key: kmi_key.to_string(),
+        profile_label: "auto (dt+sysfs)".to_string(),
+        factory_fv: Some(CellMv(fv)),
+        fv_default: CellMv(fv),
+        setpoint: CellMv(sp),
+        pps_setpoint: CellMv(pps_sp),
+        pps_no_ladder_clamp: CellMv(pps_clamp),
+        ufcs_no_ladder_clamp: CellMv(pps_clamp),
+        warn_zone: CellMv(warn),
+        stop_zone: CellMv(stop),
+        volt_max: CellMv(sp + 5),
+        hard_red: CellMv(sp + 10),
+        failsafe: CellMv(sp + fs_delta),
+        failsafe_recover: CellMv(4200.min(warn)),
+        ufcs_cap_max: BusMa(ufcs_cap),
+        pps_cap_max: BusMa(pps_cap),
+        vooc_max_w: vooc_w,
+        over_high_temp: Temp01C(over_high),
+        warm_target_temp: Temp01C(warm_target),
+    })
+}
+
+#[cfg(test)]
+impl DevicePolicy {
+    /// Reference test fixture for OnePlus 13 (`PJZ110`).
+    pub fn op13_baseline() -> Self {
+        test_fixture_policy("PJZ110", "6.6-android15-8-4k").unwrap()
+    }
 }

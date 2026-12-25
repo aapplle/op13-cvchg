@@ -26,10 +26,10 @@ use crate::control::{
 };
 use crate::device::{
     check_platform_support, detect_ufcs_pr, dt_node_enabled, find_elf64_defined_symbols,
-    lookup_profile, parse_kmi_key, parse_ko_modversions, probe_cell_series_from_dt,
-    probe_cell_series_from_ps, probe_dt_chg_cal, probe_ufcs_pr_from_dt,
-    probe_voocphy_support_from_dt, run_recon, select_ko_for_kernel, DevicePolicy, DtChgCal,
-    KoSelection, PlatformCaps, ProtoDisableMode, SocVendor,
+    parse_kmi_key, parse_ko_modversions, probe_cell_series_from_dt, probe_cell_series_from_ps,
+    probe_dt_chg_cal, probe_ufcs_pr_from_dt, probe_voocphy_support_from_dt, run_recon,
+    select_ko_for_kernel, test_fixture_policy, DevicePolicy, DtChgCal, KoSelection, PlatformCaps,
+    ProtoDisableMode, SocVendor,
 };
 use crate::netlink::uevent_is_power_supply;
 use crate::power::{cap_for_proto_with_imax, cap_from_power};
@@ -319,6 +319,225 @@ impl PidTestExt for PidState {
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 
+fn write_fdt_u32_arr(path: &std::path::Path, vals: &[u32]) {
+    if let Some(p) = path.parent() {
+        fs::create_dir_all(p).unwrap();
+    }
+    let mut bytes = Vec::with_capacity(vals.len() * 4);
+    for &v in vals {
+        bytes.extend_from_slice(&v.to_be_bytes());
+    }
+    fs::write(path, bytes).unwrap();
+}
+
+#[derive(Clone, Copy)]
+struct MockHwSpec {
+    model: &'static str,
+    soc: &'static str,
+    series: u32,
+    ufcs_sw_vbat: u32,
+    pps_sw_vbat: u32,
+    pps_nh_vbat: Option<u32>,
+    ufcs_cap_ma: u32,
+    pps_cap_ma: u32,
+    vooc_max_w: u32,
+    over_high_temp: u32,
+}
+
+fn clear_mock_dt_and_caches(env: &SysEnv) {
+    let _ = fs::remove_dir_all(&env.dt_root);
+    fs::create_dir_all(&env.dt_root).unwrap();
+    for f in [
+        env.batt_num_cache_file(),
+        env.dt_chg_fv_cache_file(),
+        env.soc_vendor_cache_file(),
+        env.voocphy_support_cache_file(),
+        env.ufcs_pr_cache_file(),
+    ] {
+        let _ = fs::remove_file(f);
+    }
+    if let Some(common_dir) = env.adp_file.parent() {
+        let _ = fs::remove_file(common_dir.join("device_power"));
+    }
+    if env.vot_dir.join("UFCS_CURR").is_dir() {
+        let _ = fs::write(
+            env.vot_dir.join("UFCS_CURR/status"),
+            "UFCS_CURR: ADAPTER_IMAX_VOTER: en=1, v=9100\nUFCS_CURR: effective=9100\n",
+        );
+    }
+    if env.vot_dir.join("PPS_CURR").is_dir() {
+        let _ = fs::write(
+            env.vot_dir.join("PPS_CURR/status"),
+            "PPS_CURR: effective=0\n",
+        );
+    }
+}
+
+fn configure_mock_hw(env: &SysEnv, spec: MockHwSpec) {
+    clear_mock_dt_and_caches(env);
+    fs::write(env.device_model_cache_file(), format!("{}\n", spec.model)).unwrap();
+    fs::write(env.soc_vendor_cache_file(), format!("{}\n", spec.soc)).unwrap();
+    write_fdt_u32_arr(
+        &env.dt_root
+            .join("soc/qcom,pmic_glink/qcom,battery_charger/oplus,batt_num"),
+        &[spec.series],
+    );
+    write_fdt_u32_arr(
+        &env.dt_root
+            .join("soc/oplus,ufcs_charge/oplus,ufcs_full_normal_sw_vbat"),
+        &[spec.ufcs_sw_vbat],
+    );
+    write_fdt_u32_arr(
+        &env.dt_root.join("soc/oplus,ufcs_charge/oplus,curr_max_ma"),
+        &[spec.ufcs_cap_ma],
+    );
+    write_fdt_u32_arr(
+        &env.dt_root
+            .join("soc/oplus,ufcs_charge/ufcs_charge_third_strategy/oplus,temp_range"),
+        &[0, 50, 120, 160, 210, 350, 440, spec.over_high_temp],
+    );
+    write_fdt_u32_arr(
+        &env.dt_root
+            .join("soc/oplus,pps_charge/oplus,pps_full_normal_sw_vbat_third"),
+        &[spec.pps_sw_vbat],
+    );
+    write_fdt_u32_arr(
+        &env.dt_root.join("soc/oplus,pps_charge/oplus,curr_max_ma"),
+        &[spec.pps_cap_ma],
+    );
+    if let Some(nh) = spec.pps_nh_vbat {
+        write_fdt_u32_arr(
+            &env.dt_root.join(
+                "soc/oplus,pps_charge/pps_charge_third_strategy/strategy_soc_range_min/strategy_temp_normal_high",
+            ),
+            &[11000, nh - 20, 5000, 0, 0, 11000, nh, 1000, 1, 0],
+        );
+    }
+    write_fdt_u32_arr(
+        &env.dt_root.join("soc/oplus,vooc/oplus,vooc_power_max_w"),
+        &[spec.vooc_max_w],
+    );
+    if let Some(common_dir) = env.adp_file.parent() {
+        fs::write(
+            common_dir.join("device_power"),
+            format!("{}\n", spec.vooc_max_w * 1000),
+        )
+        .unwrap();
+    }
+    if env.vot_dir.join("UFCS_CURR").is_dir() {
+        fs::write(
+            env.vot_dir.join("UFCS_CURR/status"),
+            format!(
+                "UFCS_CURR: MAX_VOTER: en=1, v={}\nUFCS_CURR: ADAPTER_IMAX_VOTER: en=1, v=9100\nUFCS_CURR: effective={}\n",
+                spec.ufcs_cap_ma,
+                spec.ufcs_cap_ma.min(9100)
+            ),
+        )
+        .unwrap();
+    }
+    if env.vot_dir.join("PPS_CURR").is_dir() {
+        fs::write(
+            env.vot_dir.join("PPS_CURR/status"),
+            format!(
+                "PPS_CURR: MAX_VOTER: en=1, v={}\nPPS_CURR: effective={}\n",
+                spec.pps_cap_ma, spec.pps_cap_ma
+            ),
+        )
+        .unwrap();
+    }
+}
+
+const OP13_HW: MockHwSpec = MockHwSpec {
+    model: "PJZ110",
+    soc: "qcom",
+    series: 2,
+    ufcs_sw_vbat: 4600,
+    pps_sw_vbat: 4500,
+    pps_nh_vbat: None,
+    ufcs_cap_ma: 9100,
+    pps_cap_ma: 5000,
+    vooc_max_w: 100,
+    over_high_temp: 510,
+};
+
+const PJD110_HW: MockHwSpec = MockHwSpec {
+    model: "PJD110",
+    soc: "qcom",
+    series: 2,
+    ufcs_sw_vbat: 4470,
+    pps_sw_vbat: 4470,
+    pps_nh_vbat: Some(4470),
+    ufcs_cap_ma: 3000,
+    pps_cap_ma: 3000,
+    vooc_max_w: 100,
+    over_high_temp: 510,
+};
+
+const PLG110_HW: MockHwSpec = MockHwSpec {
+    model: "PLG110",
+    soc: "mt6993",
+    series: 1,
+    ufcs_sw_vbat: 4550,
+    pps_sw_vbat: 4500,
+    pps_nh_vbat: Some(4480),
+    ufcs_cap_ma: 7300,
+    pps_cap_ma: 5000,
+    vooc_max_w: 80,
+    over_high_temp: 500,
+};
+
+const PMB110_HW: MockHwSpec = MockHwSpec {
+    model: "PMB110",
+    soc: "mt6993",
+    series: 2,
+    ufcs_sw_vbat: 4570,
+    pps_sw_vbat: 4570,
+    pps_nh_vbat: Some(4570),
+    ufcs_cap_ma: 10950,
+    pps_cap_ma: 5000,
+    vooc_max_w: 120,
+    over_high_temp: 500,
+};
+
+const PKG110_HW: MockHwSpec = MockHwSpec {
+    model: "PKG110",
+    soc: "qcom",
+    series: 1,
+    ufcs_sw_vbat: 4550,
+    pps_sw_vbat: 4500,
+    pps_nh_vbat: None,
+    ufcs_cap_ma: 3000,
+    pps_cap_ma: 5000,
+    vooc_max_w: 80,
+    over_high_temp: 510,
+};
+
+const PKX110_HW: MockHwSpec = MockHwSpec {
+    model: "PKX110",
+    soc: "qcom",
+    series: 1,
+    ufcs_sw_vbat: 4550,
+    pps_sw_vbat: 4500,
+    pps_nh_vbat: None,
+    ufcs_cap_ma: 7300,
+    pps_cap_ma: 5000,
+    vooc_max_w: 80,
+    over_high_temp: 510,
+};
+
+const PKB110_HW: MockHwSpec = MockHwSpec {
+    model: "PKB110",
+    soc: "mt6991",
+    series: 1,
+    ufcs_sw_vbat: 4500,
+    pps_sw_vbat: 4500,
+    pps_nh_vbat: None,
+    ufcs_cap_ma: 4000,
+    pps_cap_ma: 5000,
+    vooc_max_w: 80,
+    over_high_temp: 510,
+};
+
 fn make_temp_env(name: &str) -> (PathBuf, SysEnv) {
     let base = std::env::temp_dir().join(format!(
         "cvchg_op13_test_{}_{}",
@@ -424,6 +643,7 @@ fn make_temp_env(name: &str) -> (PathBuf, SysEnv) {
         dry_run: false,
         env_overrides: SysEnvOverrides::all(),
     };
+    configure_mock_hw(&env, OP13_HW);
     assert!(conf_write_default(&env, false));
     (base, env)
 }
@@ -1083,16 +1303,23 @@ fn test_multi_kmi_ko_routing_and_cross_major_guard() {
 fn test_device_topology_fv_calibration_and_platform_gate() {
     let (base, env) = make_temp_env("device_topo");
 
-    // 1. Calibrated 2S OnePlus 13
-    assert_eq!(lookup_profile("PJZ110").unwrap().cell_series, 2);
+    // 1. Auto-calibrated 2S OnePlus 13 (purely from DT + sysfs, zero built-in table)
     let d_op13 = DevicePolicy::resolve(&env, 0);
     assert_eq!(d_op13.cell_series, CellSeries::S2);
+    assert_eq!(d_op13.cell_series_source, "dt");
     assert_eq!(d_op13.soc_vendor, SocVendor::Qcom);
     assert_eq!(d_op13.kmi_key, "6.6-android15-8-4k");
+    assert_eq!(d_op13.fv_default, CellMv(4560));
+    assert_eq!(d_op13.pps_no_ladder_clamp, CellMv(4480));
+    assert_eq!(d_op13.ufcs_cap_max, BusMa(9100));
+    assert_eq!(d_op13.pps_cap_max, BusMa(5000));
+    assert_eq!(d_op13.vooc_max_w, 100);
+    assert_eq!(d_op13.over_high_temp, Temp01C(510));
     assert!(check_platform_support(&env).is_ok());
 
     // 2. Unknown 2S Oplus device whose power_supply/battery/voltage_max is live single-cell 4466mV,
     //    but Device Tree `oplus,batt_num` is big-endian 2 -> MUST resolve as 2S via DT!
+    clear_mock_dt_and_caches(&env);
     fs::write(env.device_model_cache_file(), "UNKNOWN2S\n").unwrap();
     let _ = fs::remove_file(env.ps_batt_dir.join("voltage_max_design"));
     fs::write(env.ps_batt_dir.join("voltage_max"), "4466000\n").unwrap();
@@ -1107,44 +1334,35 @@ fn test_device_topology_fv_calibration_and_platform_gate() {
     assert_eq!(d_dt2s.cell_series, CellSeries::S2);
     assert_eq!(d_dt2s.cell_series_source, "dt");
 
-    // Verify DTBO-calibrated profiles (Qualcomm + MediaTek Dimensity 9300–9600)
-    let p_op12 = lookup_profile("PJD110").unwrap();
-    assert_eq!((p_op12.cell_series, p_op12.setpoint_mv, p_op12.pps_cap_max_ma), (2, 4470, 3000));
-    let p_15t = lookup_profile("PLZ110").unwrap();
-    assert_eq!((p_15t.cell_series, p_15t.setpoint_mv, p_15t.pps_no_ladder_clamp_mv), (1, 4550, 4530));
-    let p_pad = lookup_profile("OPD2409").unwrap();
-    assert_eq!((p_pad.cell_series, p_pad.setpoint_mv), (1, 4485));
-    let p_pyb = lookup_profile("PYB110").unwrap();
-    assert_eq!((p_pyb.cell_series, p_pyb.setpoint_mv), (2, 4560));
-
-    // MediaTek Dimensity 9300 / 9400 / 9500 / 9600 spot checks
-    let p_fx7 = lookup_profile("PHZ110").unwrap();
-    assert_eq!((p_fx7.soc_vendor, p_fx7.cell_series, p_fx7.setpoint_mv, p_fx7.pps_cap_max_ma), (SocVendor::Mtk, 2, 4470, 3000));
-    let p_ace5u = lookup_profile("PLC110").unwrap();
-    assert_eq!((p_ace5u.soc_vendor, p_ace5u.cell_series, p_ace5u.setpoint_mv, p_ace5u.pps_cap_max_ma), (SocVendor::Mtk, 2, 4560, 3000));
-    let p_gt7 = lookup_profile("RMX6688").unwrap();
-    assert_eq!((p_gt7.soc_vendor, p_gt7.cell_series, p_gt7.setpoint_mv, p_gt7.calibrated), (SocVendor::Mtk, 1, 4550, true));
-    let p_fx9p = lookup_profile("PLG110").unwrap();
-    assert_eq!((p_fx9p.soc_vendor, p_fx9p.cell_series, p_fx9p.setpoint_mv), (SocVendor::Mtk, 1, 4550));
-    let p_ace6u = lookup_profile("PMB110").unwrap();
-    assert_eq!((p_ace6u.soc_vendor, p_ace6u.cell_series, p_ace6u.setpoint_mv, p_ace6u.pps_no_ladder_clamp_mv), (SocVendor::Mtk, 2, 4560, 4550));
-    let p_fx10pm = lookup_profile("PMX110").unwrap();
-    assert_eq!((p_fx10pm.soc_vendor, p_fx10pm.cell_series, p_fx10pm.setpoint_mv, p_fx10pm.pps_no_ladder_clamp_mv), (SocVendor::Mtk, 1, 4550, 4530));
-
-    // Global invariants across all 59 BUILTIN_PROFILES (no duplicate models, valid voltage hierarchy)
-    let mut seen_models = std::collections::HashSet::new();
-    for p in crate::device::BUILTIN_PROFILES {
-        assert!(seen_models.insert(p.model), "duplicate model in BUILTIN_PROFILES: {}", p.model);
-        assert!(p.cell_series == 1 || p.cell_series == 2);
-        assert!(p.setpoint_mv <= p.volt_max_mv && p.volt_max_mv < p.hard_red_mv && p.hard_red_mv < p.failsafe_mv);
-        assert!(p.pps_no_ladder_clamp_mv <= p.pps_setpoint_mv && p.pps_setpoint_mv <= p.setpoint_mv);
-        assert!(p.pps_cap_max_ma == 3000 || p.pps_cap_max_ma == 5000);
-        assert!(p.calibrated, "all built-in profiles must be DTBO-calibrated: {}", p.model);
+    // 3. Cross-generation DTBO auto-calibration spot checks (Qcom 6.1/6.6/6.12/6.18 & MTK MT6989–MT6995)
+    let matrix: &[(MockHwSpec, i64, i64, i64, i64, i64)] = &[
+        (MockHwSpec { model: "PJD110", soc: "qcom", series: 2, ufcs_sw_vbat: 4470, pps_sw_vbat: 4470, pps_nh_vbat: Some(4470), ufcs_cap_ma: 3000, pps_cap_ma: 3000, vooc_max_w: 100, over_high_temp: 530 }, 4470, 4450, 3000, 3000, 530),
+        (MockHwSpec { model: "PLZ110", soc: "qcom", series: 1, ufcs_sw_vbat: 4550, pps_sw_vbat: 4550, pps_nh_vbat: Some(4550), ufcs_cap_ma: 9100, pps_cap_ma: 5000, vooc_max_w: 100, over_high_temp: 510 }, 4550, 4530, 9100, 5000, 510),
+        (MockHwSpec { model: "PLK110", soc: "qcom", series: 2, ufcs_sw_vbat: 4570, pps_sw_vbat: 4530, pps_nh_vbat: Some(4480), ufcs_cap_ma: 10900, pps_cap_ma: 5000, vooc_max_w: 120, over_high_temp: 510 }, 4560, 4480, 10900, 5000, 510),
+        (MockHwSpec { model: "PYB110", soc: "art",  series: 2, ufcs_sw_vbat: 4580, pps_sw_vbat: 4580, pps_nh_vbat: Some(4580), ufcs_cap_ma: 9100, pps_cap_ma: 5000, vooc_max_w: 100, over_high_temp: 510 }, 4560, 4550, 9100, 5000, 510),
+        (MockHwSpec { model: "PHZ110", soc: "mt6989", series: 2, ufcs_sw_vbat: 4470, pps_sw_vbat: 4470, pps_nh_vbat: Some(4470), ufcs_cap_ma: 3000, pps_cap_ma: 3000, vooc_max_w: 100, over_high_temp: 510 }, 4470, 4450, 3000, 3000, 510),
+        (PLG110_HW, 4550, 4480, 7300, 5000, 500),
+        (PMB110_HW, 4560, 4550, 10950, 5000, 500),
+        (MockHwSpec { model: "PMX110", soc: "mt6995", series: 1, ufcs_sw_vbat: 4550, pps_sw_vbat: 4550, pps_nh_vbat: Some(4550), ufcs_cap_ma: 7300, pps_cap_ma: 5000, vooc_max_w: 80, over_high_temp: 510 }, 4550, 4530, 7300, 5000, 510),
+    ];
+    for &(spec, want_fv, want_clamp, want_ufcs, want_pps, want_hi) in matrix {
+        configure_mock_hw(&env, spec);
+        let pol = DevicePolicy::resolve(&env, 0);
+        assert!(pol.is_valid_voltage_hierarchy(), "model={}", spec.model);
+        assert_eq!(pol.cell_series.as_u8(), spec.series as u8, "model={}", spec.model);
+        assert_eq!(pol.fv_default, CellMv(want_fv), "model={}", spec.model);
+        assert_eq!(pol.pps_no_ladder_clamp, CellMv(want_clamp), "model={}", spec.model);
+        assert_eq!(pol.ufcs_cap_max, BusMa(want_ufcs), "model={}", spec.model);
+        assert_eq!(pol.pps_cap_max, BusMa(want_pps), "model={}", spec.model);
+        assert_eq!(pol.over_high_temp, Temp01C(want_hi), "model={}", spec.model);
+        assert_eq!(pol.warm_target_temp, Temp01C(495), "model={}", spec.model);
+        assert!(Config::default_for(&pol).validate_for(&pol).is_ok(), "model={}", spec.model);
     }
 
-    // 3. Unknown 1S Si/C device with DT oplus,batt_num=1 and 4480 mV factory FV
-    let _ = fs::remove_file(env.batt_num_cache_file());
+    // 4. Bare 1S Si/C device with DT oplus,batt_num=1 and 4480 mV factory FV (no DT charging nodes)
+    clear_mock_dt_and_caches(&env);
     fs::write(env.device_model_cache_file(), "UNKNOWN1S\n").unwrap();
+    fs::create_dir_all(&dt_chg).unwrap();
     fs::write(dt_chg.join("oplus,batt_num"), [0u8, 0, 0, 1]).unwrap();
     fs::write(
         &env.content_file,
@@ -1155,6 +1373,7 @@ fn test_device_topology_fv_calibration_and_platform_gate() {
     assert_eq!(d_1s.cell_series, CellSeries::S1);
     assert_eq!(d_1s.cell_series_source, "dt");
     assert_eq!(d_1s.factory_fv, Some(CellMv(4480)));
+    assert_eq!(d_1s.fv_default, CellMv(4480));
     assert_eq!(d_1s.pps_no_ladder_clamp, CellMv(4460));
 
     let conf_1s = render_default_conf_for_policy(&d_1s);
@@ -1166,7 +1385,7 @@ fn test_device_topology_fv_calibration_and_platform_gate() {
     assert_eq!(d_ov.cell_series, CellSeries::S2);
     assert_eq!(d_ov.cell_series_source, "conf");
 
-    // 4. Recon output & WebUI 1S status power calculation
+    // 5. Recon output & WebUI 1S status power calculation
     let (rc, status_out) = dispatch_webui(&env, &["status".into()]);
     assert_eq!(rc, 0);
     assert!(status_out.contains("CELL_SERIES=1\n"));
@@ -1179,7 +1398,7 @@ fn test_device_topology_fv_calibration_and_platform_gate() {
     assert!(recon_out.contains("dt_oplus_batt_num=1"));
     assert!(recon_out.contains("[GKI_SYMBOL_CRCS]"));
 
-    // 5. Fail-closed when core votables missing
+    // 6. Fail-closed when core votables missing
     fs::remove_dir_all(env.vot_dir.join("FV_MAX")).unwrap();
     assert!(check_platform_support(&env).is_err());
 
@@ -1697,69 +1916,70 @@ fn test_platform_caps_and_missing_disable_degradation() {
 
 #[test]
 fn test_device_policy_invariants_and_lookup_boundaries() {
-    // 1. Controlled profile lookup boundaries (reject unbounded alphanumeric prefix collisions).
-    assert_eq!(lookup_profile("PJZ110").map(|p| p.model), Some("PJZ110"));
-    assert_eq!(lookup_profile("pjz110").map(|p| p.model), Some("PJZ110"));
-    assert_eq!(lookup_profile("PJZ110-CN").map(|p| p.model), Some("PJZ110"));
-    assert_eq!(lookup_profile("CPH2653_EEA").map(|p| p.model), Some("CPH2653"));
-    assert_eq!(lookup_profile("PJZ110 (CN)").map(|p| p.model), Some("PJZ110"));
-    assert_eq!(lookup_profile("PJZ1100"), None);
-    assert_eq!(lookup_profile("PJZ110A"), None);
-    assert_eq!(lookup_profile("UNKNOWN"), None);
-    assert_eq!(lookup_profile(""), None);
+    // 1. SoC vendor classification covers Qualcomm (incl. Snapdragon & Art) and MediaTek
+    assert_eq!(SocVendor::from_str_loose("Snapdragon"), SocVendor::Qcom);
+    assert_eq!(SocVendor::from_str_loose("art"), SocVendor::Qcom);
+    assert_eq!(SocVendor::from_str_loose("canoe"), SocVendor::Qcom);
+    assert_eq!(SocVendor::from_str_loose("mt6993"), SocVendor::Mtk);
+    assert_eq!(SocVendor::from_str_loose("mt6995"), SocVendor::Mtk);
+    assert_eq!(SocVendor::from_str_loose(""), SocVendor::Unknown);
 
-    // 2. Global invariants across all 59 BUILTIN_PROFILES -> DevicePolicy
-    let mt6993_500 = ["PLG110", "PLG120", "PLJ110", "PME110", "PMB110"];
-    for p in crate::device::BUILTIN_PROFILES {
-        let (base, env) = make_temp_env(&format!("pol_{}", p.model));
-        fs::write(env.device_model_cache_file(), format!("{}\n", p.model)).unwrap();
-        let pol = DevicePolicy::resolve(&env, 0);
-        assert!(
-            pol.is_valid_voltage_hierarchy(),
-            "invalid voltage hierarchy for {}",
-            p.model
+    // 2. Voltage & thermal invariants across full DT FV / PPS / OVER_HIGH sweep
+    let (base, env) = make_temp_env("pol_sweep");
+    for &(ufcs_sw, pps_sw, pps_nh, oh) in &[
+        (4250u32, 4250u32, Some(4250u32), 510u32),
+        (4470, 4470, Some(4470), 530),
+        (4490, 4490, Some(4470), 510),
+        (4550, 4500, Some(4480), 500),
+        (4570, 4530, Some(4480), 510),
+        (4600, 4500, Some(4475), 510),
+        (4650, 4650, None, 500),
+    ] {
+        configure_mock_hw(
+            &env,
+            MockHwSpec {
+                model: "SWEEP_DEV",
+                soc: "qcom",
+                series: 1,
+                ufcs_sw_vbat: ufcs_sw,
+                pps_sw_vbat: pps_sw,
+                pps_nh_vbat: pps_nh,
+                ufcs_cap_ma: 9100,
+                pps_cap_ma: 5000,
+                vooc_max_w: 100,
+                over_high_temp: oh,
+            },
         );
-        assert_eq!(pol.cell_series.as_u8(), p.cell_series);
-        assert_eq!(pol.fv_default, CellMv(p.fv_default_mv));
-        assert_eq!(pol.pps_no_ladder_clamp, CellMv(p.pps_no_ladder_clamp_mv));
-        assert_eq!(pol.ufcs_no_ladder_clamp, CellMv(p.ufcs_no_ladder_clamp_mv));
-        if mt6993_500.contains(&p.model) {
-            assert_eq!(pol.over_high_temp, Temp01C(500), "model={}", p.model);
-            assert_eq!(pol.warm_target_temp, Temp01C(495), "model={}", p.model);
-            assert_eq!(
-                pol.default_engage_max_temp_01c(),
-                Temp01C(495),
-                "model={}",
-                p.model
-            );
-            assert_eq!(
-                pol.default_engage_resume_temp_01c(),
-                Temp01C(475),
-                "model={}",
-                p.model
-            );
-        } else {
-            assert_eq!(pol.over_high_temp, Temp01C(510), "model={}", p.model);
-            assert_eq!(pol.warm_target_temp, Temp01C(495), "model={}", p.model);
-            assert_eq!(
-                pol.default_engage_max_temp_01c(),
-                Temp01C(495),
-                "model={}",
-                p.model
-            );
-            assert_eq!(
-                pol.default_engage_resume_temp_01c(),
-                Temp01C(475),
-                "model={}",
-                p.model
-            );
-        }
-        let _ = fs::remove_dir_all(&base);
+        let pol = DevicePolicy::resolve(&env, 0);
+        assert!(pol.is_valid_voltage_hierarchy(), "ufcs_sw={} pps_sw={}", ufcs_sw, pps_sw);
+        assert_eq!(pol.over_high_temp, Temp01C(oh as i64));
+        assert_eq!(pol.warm_target_temp, Temp01C(495));
+        assert_eq!(pol.default_engage_max_temp_01c(), Temp01C(495));
+        assert_eq!(pol.default_engage_resume_temp_01c(), Temp01C(475));
+        assert!(Config::default_for(&pol).validate_for(&pol).is_ok());
     }
 
-    // 3. Unknown device without cache/env/factory_fv: returns "UNKNOWN", writes NO dirty cache,
+    // 3. DT FV priority immunity: fluctuating battery_log.fv_mv (e.g. 4455mV buck SPEC_VOTER)
+    //    must NOT downgrade immutable DT fast-charge FV (4560mV); live MAX_VOTER overrides DT curr_max_ma!
+    configure_mock_hw(&env, OP13_HW);
+    fs::write(
+        &env.content_file,
+        ",385,372,4420,4418,-4800,62,64,1,14,0,2400,9200,64,1,4455,6000,3000,1,98,3800,5900\n",
+    )
+    .unwrap();
+    fs::write(
+        env.vot_dir.join("PPS_CURR/status"),
+        "PPS_CURR: MAX_VOTER: en=1, v=3000\nPPS_CURR: effective=3000\n",
+    )
+    .unwrap();
+    let pol_live = DevicePolicy::resolve(&env, 0);
+    assert_eq!(pol_live.fv_default, CellMv(4560));
+    assert_eq!(pol_live.pps_cap_max, BusMa(3000));
+    assert_eq!(pol_live.profile_label, "auto (dt+sysfs)");
+
+    // 4. Bare unknown device without DT/cache/env/factory_fv: returns "UNKNOWN", writes NO dirty cache,
     //    and derives conservative 4450mV policy (never blindly assumes 4560mV).
-    let (base, env) = make_temp_env("pol_unknown");
+    clear_mock_dt_and_caches(&env);
     let _ = fs::remove_file(env.device_model_cache_file());
     let _ = fs::remove_file(&env.content_file);
     let _ = fs::remove_file(env.ps_batt_dir.join("voltage_max_design"));
@@ -1773,7 +1993,7 @@ fn test_device_policy_invariants_and_lookup_boundaries() {
         );
     }
     let pol_unk = DevicePolicy::resolve(&env, 0);
-    assert!(pol_unk.profile.is_none());
+    assert_eq!(pol_unk.profile_label, "auto (default)");
     assert_eq!(pol_unk.fv_default, CellMv(4450));
     assert_eq!(pol_unk.setpoint, CellMv(4450));
     assert_eq!(pol_unk.pps_setpoint, CellMv(4440));
@@ -1860,9 +2080,9 @@ fn test_op13_pjz110_snapshot_zero_regression() {
     assert_eq!(pol.model, "PJZ110");
     assert_eq!(pol.soc_vendor, SocVendor::Qcom);
     assert_eq!(pol.cell_series, CellSeries::S2);
-    assert_eq!(pol.cell_series_source, "profile");
+    assert_eq!(pol.cell_series_source, "dt");
     assert_eq!(pol.kmi_key, "6.6-android15-8-4k");
-    assert_eq!(pol.profile_label, "PJZ110 (calibrated)");
+    assert_eq!(pol.profile_label, "auto (dt+sysfs)");
     assert_eq!(pol.fv_default, CellMv(4560));
     assert_eq!(pol.setpoint, CellMv(4560));
     assert_eq!(pol.pps_setpoint, CellMv(4550));
@@ -1960,7 +2180,7 @@ fn test_op13_pjz110_snapshot_zero_regression() {
         "CELL_SERIES=2\n",
         "SOC_VENDOR=qcom\n",
         "KMI_KEY=6.6-android15-8-4k\n",
-        "PROFILE_MATCH=PJZ110 (calibrated)\n",
+        "PROFILE_MATCH=auto (dt+sysfs)\n",
         "BATT_LOG_OK=1\n",
         "MOD_DISABLED=0\n",
         "SVC_PID=0\n",
@@ -2103,9 +2323,16 @@ fn test_phase1b_seven_virtual_device_simulation_matrix() {
     // --------------------------------------------------------------------
     // Class 2: OnePlus 12 / Find X7 (PJD110 / PHZ110) — 2S / 4470mV / 3A PPS / pps_clamp=4450
     // --------------------------------------------------------------------
-    for model in ["PJD110", "PHZ110"] {
+    for (model, soc) in [("PJD110", "qcom"), ("PHZ110", "mt6989")] {
         let (base, env) = make_temp_env(&format!("vdev2_{}", model));
-        fs::write(env.device_model_cache_file(), format!("{}\n", model)).unwrap();
+        configure_mock_hw(
+            &env,
+            MockHwSpec {
+                model,
+                soc,
+                ..PJD110_HW
+            },
+        );
         let pol = DevicePolicy::resolve(&env, 0);
         assert_eq!(pol.cell_series, CellSeries::S2);
         assert_eq!(pol.fv_default, CellMv(4470));
@@ -2121,7 +2348,7 @@ fn test_phase1b_seven_virtual_device_simulation_matrix() {
         assert!(rendered.contains("LADDER_HOOK_ENABLE=1\n"));
         assert!(rendered.contains("SETPOINT=4470\n"));
         assert!(rendered.contains("PPS_CAP_MAX=3000\n"));
-        assert!(rendered.contains("FAILSAFE=4490\n"));
+        assert!(rendered.contains("FAILSAFE=4485\n"));
 
         let (cfg, _) = load_config_and_policy(&env);
         assert_eq!(cfg.setpoint, 4470);
@@ -2130,7 +2357,7 @@ fn test_phase1b_seven_virtual_device_simulation_matrix() {
         assert!(cfg.validate_for(&pol).is_ok());
         assert_eq!(check_conf_file(&env).0, 0);
 
-        // PPS_CAP_MAX decoupled from device profile (default stays 3000mA, manual up to 6000mA allowed, >6000 rejected)
+        // PPS_CAP_MAX decoupled from device policy (default stays 3000mA, manual up to 6000mA allowed, >6000 rejected)
         let (rc_cap_ok, out_cap_ok) = dispatch_webui(&env, &["set_conf".into(), "PPS_CAP_MAX=6000".into()]);
         assert_eq!(rc_cap_ok, 0, "manual PPS_CAP_MAX=6000 must be allowed: {}", out_cap_ok);
         let (rc_cap_hi, out_cap_hi) = dispatch_webui(&env, &["set_conf".into(), "PPS_CAP_MAX=6001".into()]);
@@ -2164,7 +2391,21 @@ fn test_phase1b_seven_virtual_device_simulation_matrix() {
     // --------------------------------------------------------------------
     {
         let (base, env) = make_temp_env("vdev3_pkt110");
-        fs::write(env.device_model_cache_file(), "PKT110\n").unwrap();
+        configure_mock_hw(
+            &env,
+            MockHwSpec {
+                model: "PKT110",
+                soc: "mt6991",
+                series: 1,
+                ufcs_sw_vbat: 4540,
+                pps_sw_vbat: 4500,
+                pps_nh_vbat: None,
+                ufcs_cap_ma: 7300,
+                pps_cap_ma: 5000,
+                vooc_max_w: 80,
+                over_high_temp: 510,
+            },
+        );
         let pol = DevicePolicy::resolve(&env, 0);
         assert_eq!(pol.soc_vendor, SocVendor::Mtk);
         assert_eq!(pol.cell_series, CellSeries::S1);
@@ -2191,7 +2432,7 @@ fn test_phase1b_seven_virtual_device_simulation_matrix() {
     // --------------------------------------------------------------------
     {
         let (base, env) = make_temp_env("vdev4_plg110");
-        fs::write(env.device_model_cache_file(), "PLG110\n").unwrap();
+        configure_mock_hw(&env, PLG110_HW);
         let pol = DevicePolicy::resolve(&env, 0);
         assert_eq!(pol.soc_vendor, SocVendor::Mtk);
         assert_eq!(pol.cell_series, CellSeries::S1);
@@ -2228,7 +2469,7 @@ fn test_phase1b_seven_virtual_device_simulation_matrix() {
     // --------------------------------------------------------------------
     {
         let (base, env) = make_temp_env("vdev5_pmb110");
-        fs::write(env.device_model_cache_file(), "PMB110\n").unwrap();
+        configure_mock_hw(&env, PMB110_HW);
         let pol = DevicePolicy::resolve(&env, 0);
         assert_eq!(pol.cell_series, CellSeries::S2);
         assert_eq!(pol.over_high_temp, Temp01C(500));
@@ -2267,7 +2508,21 @@ fn test_phase1b_seven_virtual_device_simulation_matrix() {
     // --------------------------------------------------------------------
     {
         let (base, env) = make_temp_env("vdev6_pjx110_trimmed");
-        fs::write(env.device_model_cache_file(), "PJX110\n").unwrap();
+        configure_mock_hw(
+            &env,
+            MockHwSpec {
+                model: "PJX110",
+                soc: "qcom",
+                series: 2,
+                ufcs_sw_vbat: 4540,
+                pps_sw_vbat: 4470,
+                pps_nh_vbat: None,
+                ufcs_cap_ma: 3000,
+                pps_cap_ma: 3000,
+                vooc_max_w: 100,
+                over_high_temp: 510,
+            },
+        );
         fs::remove_dir_all(env.vot_dir.join("PPS_CURR")).unwrap();
         fs::remove_dir_all(env.vot_dir.join("PPS_DISABLE")).unwrap();
         fs::remove_dir_all(env.vot_dir.join("PLC_FORCE_BUCK")).unwrap();
@@ -2298,6 +2553,7 @@ fn test_phase1b_seven_virtual_device_simulation_matrix() {
     // --------------------------------------------------------------------
     {
         let (base, env) = make_temp_env("vdev7_unknown_userspace");
+        clear_mock_dt_and_caches(&env);
         let _ = fs::remove_file(env.device_model_cache_file());
         let _ = fs::remove_file(env.ps_batt_dir.join("voltage_max_design"));
         fs::write(env.ps_batt_dir.join("voltage_max"), "4466000\n").unwrap();
@@ -2317,7 +2573,6 @@ fn test_phase1b_seven_virtual_device_simulation_matrix() {
 
         assert!(conf_write_default(&env, false));
         let (cfg, pol) = load_config_and_policy(&env);
-        assert!(pol.profile.is_none());
         assert_eq!(pol.cell_series, CellSeries::S1);
         assert_eq!(pol.cell_series_source, "dt");
         assert_eq!(pol.fv_default, CellMv(4480));
@@ -2862,7 +3117,7 @@ fn test_phase3_warm_stat_15col_and_unified_temp_bounds_mt6993() {
 
     // 2. MT6993 (PLG110, OVER_HIGH=500) eliminates 49.5-50.0C conflict band even if raw cfg=500
     let (base, env) = make_temp_env("mt6993_temp");
-    fs::write(env.device_model_cache_file(), "PLG110\n").unwrap();
+    configure_mock_hw(&env, PLG110_HW);
     let pol_plg = DevicePolicy::resolve(&env, 0);
     let cfg_high = Config {
         engage_max_temp: 500,
@@ -2911,7 +3166,7 @@ fn test_phase3_low_fv_ladder_hook_and_single_proto_caps() {
     let (base, env) = make_temp_env("low_fv_ladder");
 
     // Low-FV 4470mV device (PJD110): PPS setpoint=4460 > clamp=4450 -> MUST enable ladder_hook!
-    fs::write(env.device_model_cache_file(), "PJD110\n").unwrap();
+    configure_mock_hw(&env, PJD110_HW);
     let pol_op12 = DevicePolicy::resolve(&env, 0);
     let cfg_op12 = Config::default_for(&pol_op12);
     let eff_pps = compute_eff_thresholds_full(&cfg_op12, 8, true, pol_op12.pps_no_ladder_clamp.0);
@@ -2922,7 +3177,7 @@ fn test_phase3_low_fv_ladder_hook_and_single_proto_caps() {
     assert!(need_ladder_hook(eff_ufcs.setpoint_mv(), &pol_op12, 15));
 
     // High-clamp device (PMB110, pps_clamp=4550): PPS 4550 needs NO ladder_hook, UFCS 4560 DOES.
-    fs::write(env.device_model_cache_file(), "PMB110\n").unwrap();
+    configure_mock_hw(&env, PMB110_HW);
     let pol_pmb = DevicePolicy::resolve(&env, 0);
     assert!(!need_ladder_hook(CellMv(4550), &pol_pmb, 8));
     assert!(need_ladder_hook(CellMv(4560), &pol_pmb, 15));
@@ -3369,7 +3624,7 @@ fn test_phase4_status_policy_caps_mt6993_3a_and_trimmed() {
     let (base, env) = make_temp_env("p4_policy_caps");
 
     // 1. MT6993 (PLG110, OVER_HIGH=500, 1S, 4550mV) with 15-col warm_stat
-    fs::write(env.device_model_cache_file(), "PLG110\n").unwrap();
+    configure_mock_hw(&env, PLG110_HW);
     fs::write(
         env.cvchg_param_dir.join("warm_stat"),
         "1 1 1 440 1 1 1 440 50 2 0 495 500 495 500\n",
@@ -3396,7 +3651,7 @@ fn test_phase4_status_policy_caps_mt6993_3a_and_trimmed() {
     assert!(st.contains("CFG_ENGAGE_MAX_TEMP=460\n"));
 
     // 2. 3A low-FV device (PJD110: 4470mV, PPS clamp=4450, validate_max=4460, pps_cap=3000)
-    fs::write(env.device_model_cache_file(), "PJD110\n").unwrap();
+    configure_mock_hw(&env, PJD110_HW);
     let _ = fs::remove_file(&env.conf_path);
     fs::write(
         env.cvchg_param_dir.join("warm_stat"),
@@ -4048,47 +4303,11 @@ fn test_scheme_c_plus_low_temp_cool_mode_and_online_high_r_replays() {
 
 #[test]
 fn test_dtbo_ufcs_cap_calibration_platform_gate_svooc_warn_and_idle_target_clear() {
-    use crate::device::BUILTIN_PROFILES;
-
-    // 1. All 59 DTBO-calibrated profiles have valid UFCS cap_max (3000..=10950) & SVOOC rating (>=67W)
-    assert_eq!(BUILTIN_PROFILES.len(), 59);
-    let mut low_ufcs_count = 0usize;
-    for p in BUILTIN_PROFILES {
-        assert!(
-            (3000..=10950).contains(&p.ufcs_cap_max_ma),
-            "model={} ufcs_cap_max_ma={} out of DTBO range",
-            p.model,
-            p.ufcs_cap_max_ma
-        );
-        assert!(
-            (67..=120).contains(&p.vooc_max_w),
-            "model={} vooc_max_w={} out of range",
-            p.model,
-            p.vooc_max_w
-        );
-        let pol = DevicePolicy::from_profile(p, "6.6-android15-8-4k");
-        if pol.ufcs_below_svooc() {
-            low_ufcs_count += 1;
-        }
-    }
-    assert_eq!(low_ufcs_count, 17, "expected 17 SKUs with UFCS < SVOOC");
-
-    // Spot-check representative models
-    let op13 = lookup_profile("PJZ110").unwrap();
-    assert_eq!((op13.ufcs_cap_max_ma, op13.vooc_max_w), (9100, 100));
-    let op15 = lookup_profile("PLK110").unwrap();
-    assert_eq!((op15.ufcs_cap_max_ma, op15.vooc_max_w), (10900, 120));
-    let op12 = lookup_profile("PJD110").unwrap();
-    assert_eq!((op12.ufcs_cap_max_ma, op12.vooc_max_w), (3000, 100));
-    let fx8 = lookup_profile("PKB110").unwrap();
-    assert_eq!((fx8.ufcs_cap_max_ma, fx8.vooc_max_w), (4000, 80));
-    let neo7 = lookup_profile("RMX5060").unwrap();
-    assert_eq!((neo7.ufcs_cap_max_ma, neo7.vooc_max_w), (4000, 80));
-
-    // 2. Manual UFCS_CAP_MAX=13700 still validates & saves cleanly on OP13 (default=9100)
+    // 1. Manual UFCS_CAP_MAX=13700 still validates & saves cleanly on auto-calibrated OP13 (default=9100)
     let (base, env) = make_temp_env("dtbo_cap_svooc");
     let pol_op13 = DevicePolicy::resolve(&env, 0);
     assert_eq!(pol_op13.ufcs_cap_max, BusMa(9100));
+    assert_eq!(pol_op13.vooc_max_w, 100);
     assert!(!pol_op13.ufcs_below_svooc());
     let (rc_oc, out_oc) = dispatch_webui(&env, &["set_conf".into(), "UFCS_CAP_MAX=13700".into()]);
     assert_eq!(rc_oc, 0, "manual 13700mA must still be allowed: {}", out_oc);
@@ -4096,8 +4315,8 @@ fn test_dtbo_ufcs_cap_calibration_platform_gate_svooc_warn_and_idle_target_clear
     assert_ne!(rc_too_hi, 0);
     assert!(out_hi.contains("DETAIL=UFCS_CAP_MAX"));
 
-    // 3. Low-UFCS device (PJD110: UFCS 33W vs SVOOC 100W) emits POLICY_UFCS_LT_SVOOC=1 in webui status
-    fs::write(env.device_model_cache_file(), "PJD110\n").unwrap();
+    // 2. Low-UFCS device (PJD110: UFCS 33W vs SVOOC 100W) auto-calibrates POLICY_UFCS_LT_SVOOC=1 in webui status
+    configure_mock_hw(&env, PJD110_HW);
     let (rc_st, st_op12) = dispatch_webui(&env, &["status".into()]);
     assert_eq!(rc_st, 0);
     assert!(st_op12.contains("POLICY_UFCS_CAP_MAX=3000\n"), "{}", st_op12);
@@ -4105,7 +4324,8 @@ fn test_dtbo_ufcs_cap_calibration_platform_gate_svooc_warn_and_idle_target_clear
     assert!(st_op12.contains("POLICY_SVOOC_MAX_W=100\n"), "{}", st_op12);
     assert!(st_op12.contains("POLICY_UFCS_LT_SVOOC=1\n"), "{}", st_op12);
 
-    // 4. Unknown Oplus device dynamically derives ufcs_cap_max & vooc_max_w from UFCS_CURR:MAX_VOTER + device_power
+    // 3. Unknown Oplus device dynamically derives ufcs_cap_max & vooc_max_w from UFCS_CURR:MAX_VOTER + device_power
+    clear_mock_dt_and_caches(&env);
     fs::write(env.device_model_cache_file(), "UNKNOWN_OPLUS_X\n").unwrap();
     fs::write(
         env.vot_dir.join("UFCS_CURR/status"),
@@ -4119,14 +4339,14 @@ fn test_dtbo_ufcs_cap_calibration_platform_gate_svooc_warn_and_idle_target_clear
     assert_eq!(pol_unk.ufcs_max_w(), 44);
     assert!(pol_unk.ufcs_below_svooc());
 
-    // 5. Non-Oplus device (missing vot_dir) fails check_platform_support cleanly
+    // 4. Non-Oplus device (missing vot_dir) fails check_platform_support cleanly
     let mut non_oplus_env = env.clone();
     non_oplus_env.vot_dir = base.join("nonexistent_vot_dir");
     assert!(check_platform_support(&non_oplus_env).is_err());
     assert!(check_platform_support(&env).is_ok());
 
-    // 6. write_state_file clears TARGET_MA=0 when not engaged (Idle phase automatically drops ActiveSession)
-    fs::write(env.device_model_cache_file(), "PJZ110\n").unwrap();
+    // 5. write_state_file clears TARGET_MA=0 when not engaged (Idle phase automatically drops ActiveSession)
+    configure_mock_hw(&env, OP13_HW);
     let mut ctl = Controller::new(env.clone());
     ctl.disarm_cleanup_for_test();
     ctl.engine.phase = ChargePhase::Idle;
@@ -4823,15 +5043,15 @@ fn test_repeat_hard_red_locks_soft_cap_across_cv_only_and_unlatch() {
 #[test]
 fn test_pkx110_1s_pps_ibus_guard_and_wide_r_zero_fp() {
     let cfg = Config::default();
-    let dev = lookup_profile("PKX110").expect("PKX110 profile must exist");
-    assert_eq!(dev.cell_series, 1);
+    let dev = test_fixture_policy("PKX110", "6.6-android15-8-4k").expect("PKX110 fixture");
+    assert_eq!(dev.cell_series, CellSeries::S1);
 
     let mut cfg_pkx = cfg.clone();
-    cfg_pkx.setpoint = dev.setpoint_mv;
-    cfg_pkx.pps_setpoint = dev.pps_setpoint_mv;
-    cfg_pkx.volt_max = dev.volt_max_mv;
-    cfg_pkx.hard_red = dev.hard_red_mv;
-    cfg_pkx.failsafe = dev.failsafe_mv;
+    cfg_pkx.setpoint = dev.setpoint.0;
+    cfg_pkx.pps_setpoint = dev.pps_setpoint.0;
+    cfg_pkx.volt_max = dev.volt_max.0;
+    cfg_pkx.hard_red = dev.hard_red.0;
+    cfg_pkx.failsafe = dev.failsafe.0;
     let eff_pkx = compute_eff_thresholds(&cfg_pkx, 8); // sp=4540, warn=4485, stop=4520
 
     // 1. Replay actual PKX110 + Lenovo MC-688 ramp (02:09:20..02:09:58): ~51..68 mOhm -> MUST NOT latch high_r_mode.
@@ -5326,7 +5546,7 @@ fn test_svooc_ap_unit_gates_quantization_cap_and_cleanup() {
 fn test_svooc_txbuff_stat_19col_and_init_cap_sync() {
     use crate::config::Config;
     use crate::control::parse_svooc_stat;
-    use crate::device::{lookup_profile, DevicePolicy};
+    use crate::device::test_fixture_policy;
     use crate::service::sync_svooc_init_cap_for;
     use crate::sys::read_trimmed;
 
@@ -5350,7 +5570,7 @@ fn test_svooc_txbuff_stat_19col_and_init_cap_sync() {
     let vooc_dt = env.dt_root.join("soc/oplus,vooc");
     fs::create_dir_all(&vooc_dt).unwrap();
     fs::write(&param, "0\n").unwrap();
-    let policy = DevicePolicy::from_profile(lookup_profile("PKG110").unwrap(), "6.1-android14-11-4k");
+    let policy = test_fixture_policy("PKG110", "6.1-android14-11-4k").unwrap();
     let mut cfg = Config::default_for(&policy);
 
     // AP dual-CP (3) + default SVOOC_CV_ENABLE=1 -> pre-arms policy 7300mA automatically
@@ -5407,10 +5627,10 @@ fn test_svooc_init_cap_lifecycle_startup_protolost_hold_and_status() {
     use crate::webui::dispatch_webui;
 
     let (base, env) = make_temp_env("svooc_init_cap_lifecycle");
+    configure_mock_hw(&env, PKG110_HW);
     let vooc_dt = env.dt_root.join("soc/oplus,vooc");
     fs::create_dir_all(&vooc_dt).unwrap();
     fs::write(vooc_dt.join("oplus,voocphy_support"), 3u32.to_be_bytes()).unwrap();
-    fs::write(env.device_model_cache_file(), "PKG110\n").unwrap();
     fs::write(&env.proc_modules, "cvchg 145808 0 - Live 0x0\n").unwrap();
     fs::write(&env.conf_path, "SVOOC_CV_ENABLE=1\nVOOC_ENABLE=1\nSVOOC_CAP_MAX=7300\n").unwrap();
 
@@ -5687,7 +5907,12 @@ fn test_svooc_p0_p1_p2_audit_fixes() {
     );
 
     // 6. read_effective_temp_bounds honors svooc_stat 49.5C & WebUI status reports HT_HOLD=1 at 495
-    fs::write(env.device_model_cache_file(), "PKB110\n").unwrap();
+    configure_mock_hw(&env, PKB110_HW);
+    fs::write(
+        env.dt_root.join("soc/oplus,vooc/oplus,voocphy_support"),
+        2u32.to_be_bytes(),
+    )
+    .unwrap();
     fs::write(&env.conf_path, "SVOOC_CV_ENABLE=1\nVOOC_ENABLE=1\n").unwrap();
     fs::write(
         env.cvchg_param_dir.join("svooc_stat"),
@@ -5826,7 +6051,7 @@ fn test_tfg_guard_adsp_assist_and_unified_495_temp_bounds() {
 
     // 2. Unified 49.5°C (495) ceiling across BOTH OP13 (OVER_HIGH=510) and MT6993 (OVER_HIGH=500)
     for model in ["PJZ110", "PLG110"] {
-        let pol = DevicePolicy::from_profile(lookup_profile(model).unwrap(), "6.6-android15-8-4k");
+        let pol = test_fixture_policy(model, "6.6-android15-8-4k").unwrap();
         let mut cfg = Config::default_for(&pol);
         assert_eq!(cfg.engage_max_temp, 495);
         assert_eq!(cfg.engage_resume_temp, 475);
@@ -6475,10 +6700,10 @@ fn test_universal_cp_vbus_headroom_and_hw_trip_protection() {
     // 4. ControlEngine end-to-end: 20V immune, CP_HEADROOM step-down + 500ms fast poll,
     //    and 2x HW_TRIP locks SOFT_CAP_LOCKED & persists ovp_cap_ma across BUS_DROP.
     let (base, env) = make_temp_env("cp_headroom_hw_trip");
+    configure_mock_hw(&env, PKG110_HW);
     let vooc_dt = env.dt_root.join("soc/oplus,vooc");
     fs::create_dir_all(&vooc_dt).unwrap();
     fs::write(vooc_dt.join("oplus,voocphy_support"), 3u32.to_be_bytes()).unwrap();
-    fs::write(env.device_model_cache_file(), "PKG110\n").unwrap();
     fs::write(&env.proc_modules, "cvchg 145808 0 - Live 0x0\n").unwrap();
     fs::write(&env.conf_path, "SVOOC_CV_ENABLE=1\nVOOC_ENABLE=1\nSVOOC_CAP_MAX=7300\n").unwrap();
 
@@ -6673,7 +6898,7 @@ fn test_high_soc_coarse_lead_guards_and_calm_ocv_failsafe_recover() {
 
     // 4. High-SOC FAILSAFE_HOLD calm-OCV recovery: resting OCV 4235mV (> 4200mV) recovers after 5s zero current
     let (base, env) = make_temp_env("calm_ocv_recover");
-    fs::write(env.device_model_cache_file(), "PKX110\n").unwrap();
+    configure_mock_hw(&env, PKX110_HW);
     let _ = fs::remove_file(&env.conf_path);
     let mut ctl = Controller::new(env.clone());
     ctl.disarm_cleanup_for_test();
@@ -6764,10 +6989,10 @@ fn test_svooc_default_on_vooc_toggle_and_reset_conf_init_cap_sync() {
     use crate::sys::read_trimmed;
 
     let (base, env) = make_temp_env("svooc_default_reset_sync");
+    configure_mock_hw(&env, PKG110_HW);
     let vooc_dt = env.dt_root.join("soc/oplus,vooc");
     fs::create_dir_all(&vooc_dt).unwrap();
     fs::write(vooc_dt.join("oplus,voocphy_support"), 3u32.to_be_bytes()).unwrap();
-    fs::write(env.device_model_cache_file(), "PKG110\n").unwrap();
     let init_param = env.cvchg_param_dir.join("svooc_init_cap_ma");
     fs::write(&init_param, "0\n").unwrap();
 
@@ -6815,10 +7040,10 @@ fn test_hook_gates_zero_leak_on_5v_dcp_pd_and_post_full_trickle() {
     use crate::control::thresholds::SvoocStat;
 
     let (base, env) = make_temp_env("hook_gates_zero_leak");
+    configure_mock_hw(&env, PKG110_HW);
     let vooc_dt = env.dt_root.join("soc/oplus,vooc");
     fs::create_dir_all(&vooc_dt).unwrap();
     fs::write(vooc_dt.join("oplus,voocphy_support"), 3u32.to_be_bytes()).unwrap();
-    fs::write(env.device_model_cache_file(), "PKG110\n").unwrap();
     fs::write(&env.conf_path, "VOOC_ENABLE=1\nSHELL_TEMP_INJECT=1\n").unwrap();
 
     let sv_ok = Some(SvoocStat {
@@ -7097,7 +7322,7 @@ fn test_shell_inject_state_matrix_and_failsafe_high_soc_30s_handover() {
     }
 
     // 2. High-SOC 30s resting FAILSAFE_HOLD handover (prevents late-CV deadlock when OCV > warn-60mV)
-    fs::write(env.device_model_cache_file(), "PKX110\n").unwrap();
+    configure_mock_hw(&env, PKX110_HW);
     let _ = fs::remove_file(&env.conf_path);
     let mut ctl = Controller::new(env.clone());
     ctl.disarm_cleanup_for_test();
@@ -8078,8 +8303,7 @@ fn test_pjd110_pps_cv_only_vbus_floor_deadlock_relief_end_to_end() {
     // 3) VBUS is pinned at 8894..8898mV (vbus_min = 2*vbat) with ibat=1181..1214mA (>890+200mA);
     // 4) After 2.0s stuck at floor, ControlEngine emits PPS_FLOOR_RELIEF aligning target to
     //    ibat - 100 = 1114mA (inside kernel ±200mA deadband, preventing 5x request vbus too low).
-    let prof = lookup_profile("PJD110").expect("PJD110 profile");
-    let policy = DevicePolicy::from_profile(prof, "6.1-android14-11-4k");
+    let policy = test_fixture_policy("PJD110", "6.1-android14-11-4k").expect("PJD110 fixture");
     let mut cfg = Config::default_for(&policy);
     cfg.pps_cap_max = 6000;
     let caps = PlatformCaps {
@@ -8242,8 +8466,8 @@ fn test_ufcs_pr_dt_probe_ladder_mode_and_reconciler() {
     assert!(recon_txt.contains("ufcs_support_pr=1\n"), "{}", recon_txt);
 
     // 3. desired_ladder_mode matrix across PMS110 (PR) vs PJZ110 (non-PR) vs PPS vs SVOOC vs cold temp
-    let pol_pms = DevicePolicy::from_profile(lookup_profile("PMS110").unwrap(), "6.12-android16-6-4k");
-    let pol_op13 = DevicePolicy::from_profile(lookup_profile("PJZ110").unwrap(), "6.6-android15-8-4k");
+    let pol_pms = test_fixture_policy("PMS110", "6.12-android16-6-4k").unwrap();
+    let pol_op13 = test_fixture_policy("PJZ110", "6.6-android15-8-4k").unwrap();
     assert_eq!(
         desired_ladder_mode(CellMv(4560), &pol_pms, 15, true, UFCS_PR_FULL_TABLE_MIN_TEMP_01C),
         LadderMode::AllRows
@@ -8647,6 +8871,7 @@ fn test_insmod_error_classification_and_ko_sysfs_hardening() {
 #[test]
 fn test_dt_status_filter_vbatt_num_fallback_and_auto_dt_calibration() {
     let (base, env) = make_temp_env("dt_status_and_autocal");
+    clear_mock_dt_and_caches(&env);
 
     // 1. dt_node_enabled honors DT NUL-terminated status values
     let d_absent = base.join("st_absent");
@@ -8715,8 +8940,12 @@ fn test_dt_status_filter_vbatt_num_fallback_and_auto_dt_calibration() {
     )
     .unwrap();
     fs::write(en_ufcs.join("oplus,curr_max_ma"), 10950u32.to_be_bytes()).unwrap();
+    write_fdt_u32_arr(
+        &en_ufcs.join("ufcs_charge_third_strategy/oplus,temp_range"),
+        &[0, 50, 120, 160, 210, 350, 440, 500],
+    );
 
-    // Decoy PPS node with curr_max_ma=5000 must NOT shadow UFCS curr_max_ma=10950
+    // PPS node with curr_max_ma=5000 must NOT shadow UFCS curr_max_ma=10950, and provides pps_curr_max_ma & nh curve
     let en_pps = env.dt_root.join("soc/oplus,pps_charge");
     fs::create_dir_all(&en_pps).unwrap();
     fs::write(en_pps.join("status"), b"okay\0").unwrap();
@@ -8726,6 +8955,13 @@ fn test_dt_status_filter_vbatt_num_fallback_and_auto_dt_calibration() {
         4550u32.to_be_bytes(),
     )
     .unwrap();
+    write_fdt_u32_arr(
+        &en_pps.join("pps_charge_third_strategy/strategy_soc_range_min/strategy_temp_normal_high"),
+        &[11000, 4520, 5000, 0, 0, 11000, 4540, 1000, 1, 0],
+    );
+
+    let en_vooc = env.dt_root.join("soc/oplus_chg/oplus,vooc_power_max_w");
+    write_fdt_u32_arr(&en_vooc, &[120]);
 
     let (series, series_path) = probe_cell_series_from_dt(&env).expect("qcom,vbatt_num fallback");
     assert_eq!(series, 1);
@@ -8736,11 +8972,15 @@ fn test_dt_status_filter_vbatt_num_fallback_and_auto_dt_calibration() {
         DtChgCal {
             ufcs_sw_vbat: Some(4570),
             pps_sw_vbat: Some(4550),
+            pps_third_nh_vbat: Some(4540),
             ufcs_curr_max_ma: Some(10950),
+            pps_curr_max_ma: Some(5000),
+            vooc_max_w: Some(120),
+            over_high_temp: Some(500),
         }
     );
 
-    // 3. Unlisted SKU with NO battery_log FV & NO ps_batt voltage_max_design auto-calibrates from DT
+    // 3. Zero-profile SKU with NO battery_log FV & NO ps_batt voltage_max_design auto-calibrates purely from DT
     fs::write(env.device_model_cache_file(), "FUTURE_UNLISTED_1S\n").unwrap();
     let _ = fs::remove_file(env.ps_batt_dir.join("voltage_max_design"));
     let _ = fs::remove_file(env.ps_batt_dir.join("constant_charge_voltage_max"));
@@ -8749,25 +8989,32 @@ fn test_dt_status_filter_vbatt_num_fallback_and_auto_dt_calibration() {
     let _ = fs::remove_file(env.dt_chg_fv_cache_file());
 
     let pol = DevicePolicy::resolve(&env, 0);
-    assert!(pol.profile.is_none());
-    assert_eq!(pol.profile_label, "auto (dt-calibrated)");
+    assert_eq!(pol.profile_label, "auto (dt)");
     assert_eq!(pol.cell_series, CellSeries::S1);
     assert_eq!(pol.cell_series_source, "dt");
     assert_eq!(pol.factory_fv, None);
     assert_eq!(pol.fv_default, CellMv(4560));
     assert_eq!(pol.setpoint, CellMv(4560));
     assert_eq!(pol.pps_setpoint, CellMv(4550));
-    assert_eq!(pol.pps_no_ladder_clamp, CellMv(4530));
+    assert_eq!(pol.pps_no_ladder_clamp, CellMv(4530)); // min(nh=4540, psw-20=4530)
     assert_eq!(pol.ufcs_cap_max, BusMa(10950));
+    assert_eq!(pol.pps_cap_max, BusMa(5000));
+    assert_eq!(pol.vooc_max_w, 120);
+    assert_eq!(pol.over_high_temp, Temp01C(500));
+    assert_eq!(pol.warm_target_temp, Temp01C(495));
     assert!(pol.is_valid_voltage_hierarchy());
     assert!(Config::default_for(&pol).validate_for(&pol).is_ok());
 
-    // Cache file written and recon exposes DT sw_vbat fields
+    // Cache file written and round-trips identically even after DT dir cleared; recon exposes all DT fields
     assert!(env.dt_chg_fv_cache_file().is_file());
     let recon = run_recon(&env);
     assert!(recon.contains("dt_ufcs_sw_vbat=4570\n"), "{}", recon);
     assert!(recon.contains("dt_pps_sw_vbat=4550\n"), "{}", recon);
+    assert!(recon.contains("dt_pps_third_nh_vbat=4540\n"), "{}", recon);
     assert!(recon.contains("dt_ufcs_curr_max_ma=10950\n"), "{}", recon);
+    assert!(recon.contains("dt_pps_curr_max_ma=5000\n"), "{}", recon);
+    assert!(recon.contains("dt_vooc_max_w=120\n"), "{}", recon);
+    assert!(recon.contains("dt_over_high_temp=500\n"), "{}", recon);
 
     // 4. Extreme DT bounds clamp safely while preserving voltage hierarchy & config validation
     let _ = fs::remove_file(env.dt_chg_fv_cache_file());
@@ -8777,27 +9024,21 @@ fn test_dt_status_filter_vbatt_num_fallback_and_auto_dt_calibration() {
     )
     .unwrap();
     fs::write(en_ufcs.join("oplus,curr_max_ma"), 15000u32.to_be_bytes()).unwrap();
+    fs::write(en_pps.join("oplus,curr_max_ma"), 10000u32.to_be_bytes()).unwrap();
     fs::write(
         en_pps.join("oplus,pps_full_normal_sw_vbat_third"),
         4650u32.to_be_bytes(),
     )
     .unwrap();
     let pol_edge = DevicePolicy::resolve(&env, 0);
-    assert_eq!(pol_edge.profile_label, "auto (dt-calibrated)");
+    assert_eq!(pol_edge.profile_label, "auto (dt)");
     assert_eq!(pol_edge.fv_default, CellMv(4350));
     assert_eq!(pol_edge.pps_setpoint, CellMv(4340));
     assert_eq!(pol_edge.pps_no_ladder_clamp, CellMv(4340));
     assert_eq!(pol_edge.ufcs_cap_max, BusMa(13700));
+    assert_eq!(pol_edge.pps_cap_max, BusMa(6000));
     assert!(pol_edge.is_valid_voltage_hierarchy());
     assert!(Config::default_for(&pol_edge).validate_for(&pol_edge).is_ok());
-
-    // 5. Built-in calibrated SKU (PJZ110) ignores DT auto-calibration (zero regression)
-    fs::write(env.device_model_cache_file(), "PJZ110\n").unwrap();
-    let pol_known = DevicePolicy::resolve(&env, 0);
-    assert_eq!(pol_known.profile_label, "PJZ110 (calibrated)");
-    assert_eq!(pol_known.fv_default, CellMv(4560));
-    assert_eq!(pol_known.pps_no_ladder_clamp, CellMv(4480));
-    assert_eq!(pol_known.ufcs_cap_max, BusMa(9100));
 
     let _ = fs::remove_dir_all(base);
 }

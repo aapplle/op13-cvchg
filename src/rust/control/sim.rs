@@ -19,7 +19,7 @@ use crate::control::proto::FastProto;
 use crate::control::thresholds::{
     KernelSafetyParseResult, KernelSafetyVote, SvoocStat, TfgStat, WarmStat,
 };
-use crate::device::{lookup_profile, DevicePolicy, PlatformCaps};
+use crate::device::{test_fixture_policy, DevicePolicy, PlatformCaps};
 use crate::sys::BatteryLog;
 use crate::units::{BusMa, CellSeries, Temp01C};
 
@@ -132,10 +132,10 @@ fn triangular_noise(state: &mut u64) -> f64 {
     u1 - u2
 }
 
-/// Build a calibrated `DevicePolicy` + default `Config` + full `PlatformCaps` for any built-in SKU.
+/// Build a synthetic `DevicePolicy` + default `Config` + full `PlatformCaps` for simulation fixtures.
 pub(crate) fn policy_and_config_for_model(model: &str) -> (DevicePolicy, Config, PlatformCaps) {
-    let p = lookup_profile(model).unwrap_or_else(|| panic!("missing builtin profile {}", model));
-    let policy = DevicePolicy::from_profile(p, "6.6-android15-8-4k");
+    let policy = test_fixture_policy(model, "6.6-android15-8-4k")
+        .unwrap_or_else(|| panic!("missing test fixture for {}", model));
     let cfg = Config::default_for(&policy);
     let is_adsp = matches!(
         model,
