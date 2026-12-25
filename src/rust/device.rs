@@ -1713,6 +1713,9 @@ pub fn run_recon(env: &SysEnv) -> String {
         let v = read_trimmed(&env.cvchg_param_dir.join(p)).unwrap_or_else(|| "NA".into());
         out.push_str(&format!("{}={}\n", p, v));
     }
+    if let Some(canary) = read_trimmed(&env.cvchg_param_dir.join("svooc_canary")) {
+        out.push_str(&format!("svooc_canary={}\n", canary));
+    }
     out.push('\n');
 
     let ko_dirs = [

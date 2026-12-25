@@ -87,7 +87,7 @@ static void puc_restore_all(void);
 
 /* 单调递增 ABI 版本号：钩子/参数契约变更时递增，须与 src/rust/sys.rs EXPECTED_KO_ABI 一致，
  * 供守护进程在软重启/热升级后识别并自动 rmmod + insmod 替换驻留的旧版 cvchg.ko。 */
-#define CVCHG_KO_ABI 8
+#define CVCHG_KO_ABI 9
 
 static int ko_abi_get(char *buf, const struct kernel_param *kp)
 {
@@ -1064,11 +1064,14 @@ struct warm_slot {
 	const char *tag;
 	unsigned long def_addr;
 	unsigned long nh_addr;
+	unsigned long hi_addr;
 	s32 orig_def;
 	s32 over_high;
 	s32 target_temp;
 	bool captured;
 	bool active;
+	bool poisoned;
+	bool canary_logged;
 };
 
 static struct warm_slot warm_slots[WARM_SLOT_NUM] = {
@@ -1752,6 +1755,11 @@ static bool warm_scan_sub10(unsigned long fn, int *nh_out)
 	return true;
 }
 
+static inline bool warm_val_near(s32 v, s32 ref)
+{
+	return v >= ref - 20 && v <= ref + 20;
+}
+
 /* 写前对单个协议槽位做四重连续内存值域校验并写目标温度（需已持 warm_lock） */
 static int warm_apply_slot_locked(struct warm_slot *s, unsigned long def_a,
 				  unsigned long nh_a, unsigned long hi_a,
@@ -1789,6 +1797,7 @@ static int warm_apply_slot_locked(struct warm_slot *s, unsigned long def_a,
 		}
 		s->def_addr    = def_a;
 		s->nh_addr     = nh_a;
+		s->hi_addr     = hi_a;
 		s->orig_def    = v_def;
 		s->over_high   = v_hi;
 		s->target_temp = tgt;
@@ -1798,9 +1807,33 @@ static int warm_apply_slot_locked(struct warm_slot *s, unsigned long def_a,
 		*out_def = v_def;
 		*out_tgt = tgt;
 	} else {
+		s32 cur_hi, cur_def, cur_nh;
+
+		if (s->poisoned)
+			return -3;
 		/* 地址一致性校验（防异常指针漂移） */
-		if (s->def_addr != def_a || s->nh_addr != nh_a)
+		if (s->def_addr != def_a || s->nh_addr != nh_a || s->hi_addr != hi_a)
 			return -2;
+		/* 运行期二次值域金丝雀：确认只读邻域 over_high 未突变且 def/nh 仍在合法温区
+		 * [300, 560] 的 orig±20 或 target±20 内，发现偏移漂移/堆复用立即自熔断停写。 */
+		cur_hi  = (s32)puc_rd_u32((const void *)s->hi_addr);
+		cur_def = (s32)puc_rd_u32((const void *)s->def_addr);
+		cur_nh  = (s32)puc_rd_u32((const void *)s->nh_addr);
+		if (cur_hi != s->over_high ||
+		    cur_def < 300 || cur_def > 560 ||
+		    cur_nh < 300 || cur_nh > 560 ||
+		    (!warm_val_near(cur_def, s->orig_def) &&
+		     !warm_val_near(cur_def, s->target_temp)) ||
+		    (!warm_val_near(cur_nh, s->orig_def) &&
+		     !warm_val_near(cur_nh, s->target_temp))) {
+			s->poisoned = true;
+			s->active   = false;
+			*out_lo  = cur_nh;
+			*out_hi  = cur_hi;
+			*out_def = cur_def;
+			*out_tgt = s->target_temp;
+			return -3;
+		}
 		*out_lo  = (s32)puc_rd_u32((const void *)(s->nh_addr - 4));
 		*out_hi  = s->over_high;
 		*out_def = s->orig_def;
@@ -1882,6 +1915,8 @@ static void warm_handle_gated(int slot_idx, unsigned long base, int nh_off, int 
 
 	if (!READ_ONCE(*gate_var) || !kaddr_valid(base) || (base & 7))
 		return;
+	if (READ_ONCE(s->poisoned))
+		return;
 
 	atomic_inc(&warm_calls);
 
@@ -1895,14 +1930,17 @@ static void warm_handle_gated(int slot_idx, unsigned long base, int nh_off, int 
 		return;
 	}
 
-	/* 热路径免锁快速短路：已捕获且激活、地址一致且 default 仍等于 target_temp；
-	 * 若内核在温区边界改写了 default_nh_temp，则穿透进锁内由 warm_apply_slot_locked() 自愈回写。 */
+	/* 热路径免锁快速短路：已捕获且激活、地址一致、default == target_temp 且 over_high 未突变；
+	 * 若内核改写 default_nh_temp 或邻域 over_high 异常漂移，则穿透进锁内执行自愈或金丝雀熔断。 */
 	if (READ_ONCE(s->active) && READ_ONCE(s->captured)) {
 		unsigned long cap_def = READ_ONCE(s->def_addr);
+		unsigned long cap_hi  = READ_ONCE(s->hi_addr);
 		s32 cap_tgt = READ_ONCE(s->target_temp);
 
 		if (cap_def == def_a && READ_ONCE(s->nh_addr) == nh_a &&
-		    (s32)puc_rd_u32((const void *)cap_def) == cap_tgt)
+		    cap_hi == hi_a &&
+		    (s32)puc_rd_u32((const void *)cap_def) == cap_tgt &&
+		    (s32)puc_rd_u32((const void *)cap_hi) == READ_ONCE(s->over_high))
 			return;
 	}
 
@@ -1916,6 +1954,14 @@ static void warm_handle_gated(int slot_idx, unsigned long base, int nh_off, int 
 		pr_info("cvchg: warm %s patched %d -> %d (lo=%d hi=%d def=%px nh=%px)\n",
 			s->tag, v_def, v_tgt, v_lo, v_hi,
 			(void *)def_a, (void *)nh_a);
+	} else if (rc == -3) {
+		atomic_inc(&warm_skipped);
+		if (!READ_ONCE(s->canary_logged)) {
+			WRITE_ONCE(s->canary_logged, true);
+			pr_warn("cvchg: warm %s canary tripped (def=%d nh=%d hi=%d exp_orig=%d exp_tgt=%d exp_hi=%d) -> disabled\n",
+				s->tag, v_def, v_lo, v_hi,
+				READ_ONCE(s->orig_def), v_tgt, READ_ONCE(s->over_high));
+		}
 	} else if (rc < 0) {
 		atomic_inc(&warm_skipped);
 		if (READ_ONCE(warm_debug))
@@ -2664,6 +2710,19 @@ static atomic_t svooc_lockv        = ATOMIC_INIT(0);
 static atomic_t svooc_ap_seen      = ATOMIC_INIT(0);
 static atomic_t svooc_curr_patched = ATOMIC_INIT(0);
 static atomic_t svooc_req_lvl      = ATOMIC_INIT(0);
+static atomic_t svooc_poisoned     = ATOMIC_INIT(0);
+
+static int svooc_canary_get(char *buf, const struct kernel_param *kp)
+{
+	int n = int_str(buf, atomic_read(&svooc_poisoned));
+
+	buf[n++] = '\n';
+	return n;
+}
+
+static const struct kernel_param_ops svooc_canary_ops = { .get = svooc_canary_get };
+module_param_cb(svooc_canary, &svooc_canary_ops, NULL, 0444);
+MODULE_PARM_DESC(svooc_canary, "read: 1 if SVOOC runtime value-range canary tripped (fail-closed disabled), 0 = ok");
 
 static inline void svooc_lock(unsigned long *flags)  { cv_irq_lock(&svooc_lockv, flags); }
 static inline void svooc_unlock(unsigned long flags) { cv_irq_unlock(&svooc_lockv, flags); }
@@ -2674,6 +2733,16 @@ static int g_sv_off_fcl, g_sv_off_pcc, g_sv_off_pcc_en;
 static int g_sv_off_adapter_type, g_sv_off_txbuff, g_sv_off_ask_cmd, g_sv_off_adjust_curr;
 static int g_vooc_qtr_nh, g_vooc_qtr_def;
 static int g_vphy_ra_nh, g_vphy_ra_hi;
+
+static void svooc_canary_trip(const char *why, u32 cur_max, u32 cur_ap,
+			      u32 cur_temp, u8 pcc_en, u32 cur_fcl, u32 cur_pcc)
+{
+	if (atomic_xchg(&svooc_poisoned, 1) == 0)
+		pr_err("cvchg: svooc canary tripped (%s: max=%u ap=%u temp=%u pcc_en=%u fcl=%u pcc=%u off=%#x/%#x/%#x/%#x/%#x/%#x) -> disabled\n",
+		       why, cur_max, cur_ap, cur_temp, pcc_en, cur_fcl, cur_pcc,
+		       g_sv_off_max, g_sv_off_ap, g_sv_off_temp,
+		       g_sv_off_pcc_en, g_sv_off_fcl, g_sv_off_pcc);
+}
 
 /* 安全辅助函数地址范围（用于 LR 判别从 CP 3A 故障钳流与硬件安全超时） */
 static unsigned long g_sv_intr_s, g_sv_intr_e;
@@ -2748,6 +2817,8 @@ static int svooc_ibus_set(const char *val, const struct kernel_param *kp)
 		return ret;
 	if (!svooc_ma_valid(v))
 		return -EINVAL;
+	if (atomic_read(&svooc_poisoned) && v != 0)
+		return -EIO;
 	svooc_lock(&flags);
 	WRITE_ONCE(svooc_ibus_ma, v);
 	if (v == 0)
@@ -2779,6 +2850,8 @@ static int svooc_init_cap_set(const char *val, const struct kernel_param *kp)
 		return ret;
 	if (!svooc_ma_valid(v))
 		return -EINVAL;
+	if (atomic_read(&svooc_poisoned) && v != 0)
+		return -EIO;
 	WRITE_ONCE(svooc_init_cap_ma, v);
 	return 0;
 }
@@ -3353,10 +3426,15 @@ static int svooc_curr_pre(struct kprobe *kp, struct pt_regs *regs)
 {
 	unsigned long chip = (unsigned long)regs->regs[0];
 	unsigned long lr   = (unsigned long)regs->regs[30];
-	unsigned long flags;
-	u32 cur_max, cur_ap, cur_temp, req_lvl;
+	unsigned long max_a, ap_a, temp_a, flags;
+	u32 cur_max, cur_ap, cur_temp, cur_fcl = 0, cur_pcc = 0, req_lvl;
+	u8 pcc_en_v = 0;
+	bool has_pcc_en = false, has_fcl = false, has_pcc = false;
+	const char *canary_why = NULL;
 	int req_ma;
 
+	if (atomic_read(&svooc_poisoned))
+		return 0;
 	if (!kaddr_valid(chip) || (chip & 7))
 		return 0;
 
@@ -3370,9 +3448,70 @@ static int svooc_curr_pre(struct kprobe *kp, struct pt_regs *regs)
 		warm_handle_gated(WARM_SLOT_VPHY, chip,
 				  g_vphy_ra_nh, g_vphy_ra_nh + 4, g_vphy_ra_hi, &svooc_warm_hook);
 
-	cur_max  = puc_rd_u32((const void *)(chip + (unsigned long)g_sv_off_max));
-	cur_ap   = puc_rd_u32((const void *)(chip + (unsigned long)g_sv_off_ap));
-	cur_temp = puc_rd_u32((const void *)(chip + (unsigned long)g_sv_off_temp));
+	max_a  = chip + (unsigned long)g_sv_off_max;
+	ap_a   = chip + (unsigned long)g_sv_off_ap;
+	temp_a = chip + (unsigned long)g_sv_off_temp;
+	if (!kaddr_valid(max_a) || (max_a & 3) ||
+	    !kaddr_valid(ap_a) || (ap_a & 3) ||
+	    !kaddr_valid(temp_a) || (temp_a & 3))
+		return 0;
+
+	cur_max  = puc_rd_u32((const void *)max_a);
+	cur_ap   = puc_rd_u32((const void *)ap_a);
+	cur_temp = puc_rd_u32((const void *)temp_a);
+
+	if (g_sv_off_pcc_en > 0) {
+		unsigned long pe_a = chip + (unsigned long)g_sv_off_pcc_en;
+
+		if (!kaddr_valid(pe_a))
+			return 0;
+		pcc_en_v = READ_ONCE(*(const u8 *)pe_a);
+		has_pcc_en = true;
+	}
+	if (g_sv_off_fcl > 0) {
+		unsigned long fcl_a = chip + (unsigned long)g_sv_off_fcl;
+
+		if (!kaddr_valid(fcl_a) || (fcl_a & 3))
+			return 0;
+		cur_fcl = puc_rd_u32((const void *)fcl_a);
+		has_fcl = true;
+	}
+	if (g_sv_off_pcc > 0) {
+		unsigned long pcc_a = chip + (unsigned long)g_sv_off_pcc;
+
+		if (!kaddr_valid(pcc_a) || (pcc_a & 3))
+			return 0;
+		cur_pcc = puc_rd_u32((const void *)pcc_a);
+		has_pcc = true;
+	}
+
+	/* 运行期值域金丝雀（防 OTA 结构体偏移错位导致写坏相邻堆字段）：
+	 * - cur_max / cur_pcc 为 7-bit 协议档位（0..127，54 机型实测 current_default <= 110）；
+	 * - cur_ap / cur_temp / cur_fcl 兼容 1S 机型 IBAT/100 尺度（实测 OPD2506=182, PMH110=146，上限 250）；
+	 * - pcc_support 必须为布尔 0/1。任一越界则零写入、清目标并永久熔断。 */
+	if (cur_max > 127u)
+		canary_why = "cur_max";
+	else if (cur_ap > 250u)
+		canary_why = "cur_ap";
+	else if (cur_temp > 250u)
+		canary_why = "cur_temp";
+	else if (has_pcc_en && pcc_en_v > 1u)
+		canary_why = "pcc_en";
+	else if (has_fcl && cur_fcl > 250u)
+		canary_why = "cur_fcl";
+	else if (has_pcc && cur_pcc > 127u)
+		canary_why = "cur_pcc";
+
+	if (canary_why) {
+		svooc_lock(&flags);
+		WRITE_ONCE(svooc_ibus_ma, 0);
+		WRITE_ONCE(svooc_init_cap_ma, 0);
+		svooc_restore_state_locked();
+		svooc_unlock(flags);
+		svooc_canary_trip(canary_why, cur_max, cur_ap, cur_temp,
+				  pcc_en_v, cur_fcl, cur_pcc);
+		return 0;
+	}
 
 	svooc_lock(&flags);
 	if (chip != g_sv_chip) {
@@ -3419,21 +3558,21 @@ static int svooc_curr_pre(struct kprobe *kp, struct pt_regs *regs)
 		req_lvl = cur_temp;
 
 	/* PCC 绕过：暂存并置 0 pcc_support，防止函数尾部把 current_pcc 写回覆写 current_expect */
-	if (g_sv_off_pcc_en > 0) {
+	if (has_pcc_en) {
 		unsigned long pe_a = chip + (unsigned long)g_sv_off_pcc_en;
 
-		if (kaddr_valid(pe_a) && READ_ONCE(*(const u8 *)pe_a) == 1) {
+		if (READ_ONCE(*(const u8 *)pe_a) == 1) {
 			g_sv_stock_pcc_en = 1;
 			WRITE_ONCE(*(u8 *)pe_a, 0);
 			g_sv_pcc_bypassed = true;
 		}
 	}
 
-	WRITE_ONCE(*(u32 *)(chip + (unsigned long)g_sv_off_max), req_lvl);
-	WRITE_ONCE(*(u32 *)(chip + (unsigned long)g_sv_off_ap),  req_lvl);
-	if (g_sv_off_fcl > 0)
+	WRITE_ONCE(*(u32 *)max_a, req_lvl);
+	WRITE_ONCE(*(u32 *)ap_a,  req_lvl);
+	if (has_fcl)
 		WRITE_ONCE(*(u32 *)(chip + (unsigned long)g_sv_off_fcl), 0);
-	if (g_sv_off_pcc > 0)
+	if (has_pcc)
 		WRITE_ONCE(*(u32 *)(chip + (unsigned long)g_sv_off_pcc), 0);
 	g_sv_written_max = req_lvl;
 	svooc_unlock(flags);
@@ -3477,6 +3616,8 @@ static int svooc_txbuff_pre(struct kprobe *kp, struct pt_regs *regs)
 
 	/* 无待回落事务时：仅在用户态预授权解锁时放行；
 	 * 不因 svooc_ibus_ma >= 300 短路，确保启动瞬断或会话中途掉电重握手仍能解锁首帧上限。 */
+	if (atomic_read(&svooc_poisoned))
+		return 0;
 	if (!pending_rb && init_ma < 300)
 		return 0;
 	if (!kaddr_valid(chip) || (chip & 7))

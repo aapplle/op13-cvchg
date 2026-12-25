@@ -8802,3 +8802,40 @@ fn test_dt_status_filter_vbatt_num_fallback_and_auto_dt_calibration() {
     let _ = fs::remove_dir_all(base);
 }
 
+#[test]
+fn test_ko_abi9_canary_recon_and_stat_compat() {
+    let (base, env) = make_temp_env("ko_abi9_canary");
+    assert_eq!(EXPECTED_KO_ABI, 9);
+
+    // 1. 9-col puc_stat (with orig_last_vbat) remains 100% compatible with existing 8-col consumers
+    fs::write(
+        env.cvchg_param_dir.join("puc_stat"),
+        "12 3 1 0 1 888 0 0 4480\n",
+    )
+    .unwrap();
+    let (rc, st) = dispatch_webui(&env, &["status".into()]);
+    assert_eq!(rc, 0);
+    assert!(st.contains("PUC_STAT=12 3 1 0 1 888 0 0 4480\n"), "{}", st);
+    assert!(st.contains("PUC_PATCHED=3\n"), "{}", st);
+    assert!(st.contains("PUC_SKIPPED=0\n"), "{}", st);
+
+    // 2. 18-col svooc_stat & 15-col warm_stat unchanged; svooc_canary exported in recon when present
+    let sv = crate::control::parse_svooc_stat("1 1 1 500 73 0 480 0 1 1 440 495 500 1 1 1 50 1")
+        .expect("18-col svooc_stat");
+    assert!(sv.curr_ok && sv.full_ok && sv.warm_ok && sv.pcc_bypass && sv.vphy_warm_act);
+    assert!(sv.txbuff_ok && sv.init_orig == 50 && sv.init_sent);
+
+    let ws = parse_warm_stat("1 1 1 440 1 0 0 0 20 2 1 495 510 0 0").expect("15-col warm_stat");
+    assert_eq!(ws.skipped, 1);
+    assert_eq!(ws.captured_target_temp(Some(15)), Some(Temp01C(495)));
+    assert_eq!(ws.captured_over_high_temp(Some(15)), Some(Temp01C(510)));
+
+    let recon_no_canary = run_recon(&env);
+    assert!(!recon_no_canary.contains("svooc_canary="));
+    fs::write(env.cvchg_param_dir.join("svooc_canary"), "1\n").unwrap();
+    let recon_canary = run_recon(&env);
+    assert!(recon_canary.contains("svooc_canary=1\n"), "{}", recon_canary);
+
+    let _ = fs::remove_dir_all(base);
+}
+
