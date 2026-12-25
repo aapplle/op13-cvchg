@@ -7117,10 +7117,21 @@ fn test_timer_reset_strategy_isolation_fault_guards_and_renego_deadlock_fix() {
     assert!(FastProto::Svooc.is_tr_crosstalk(8));
     assert!(!FastProto::Svooc.is_tr_crosstalk(14));
 
-    assert!(svooc_tr_exit_ready(2, 4900));
-    assert!(svooc_tr_exit_ready(6, 5100));
-    assert!(!svooc_tr_exit_ready(14, 4900));
-    assert!(!svooc_tr_exit_ready(2, 6500));
+    assert!(svooc_tr_exit_ready(2, 4900, None, None, None, false, 0, 3500));
+    assert!(svooc_tr_exit_ready(6, 5100, None, None, None, false, 0, 3500));
+    assert!(!svooc_tr_exit_ready(14, 4900, None, None, None, false, 0, 3500));
+    assert!(!svooc_tr_exit_ready(2, 6500, None, None, None, false, 4000, 3500));
+    // PKJ110 vooc_online_keep soft-exit path: ct stays 14 on plugged cable while vbus drops <6V
+    assert!(!svooc_tr_exit_ready(14, 5153, Some(false), Some(false), Some(true), true, 1000, 3500));
+    assert!(!svooc_tr_exit_ready(14, 5153, Some(false), Some(false), Some(false), false, 1000, 3500));
+    assert!(svooc_tr_exit_ready(14, 5153, Some(false), Some(false), Some(false), true, 1000, 3500));
+    assert!(!svooc_tr_exit_ready(14, 8600, Some(false), Some(false), Some(false), true, 4000, 3500));
+    // Sustained low-VBUS fallback (>=3.5s) when vooc_* columns are missing or keep stays 1,
+    // but blocked if vooc_started or vooc_charging is still active.
+    assert!(svooc_tr_exit_ready(14, 5153, None, None, None, false, 3500, 3500));
+    assert!(svooc_tr_exit_ready(14, 5153, Some(false), Some(false), Some(true), true, 3500, 3500));
+    assert!(!svooc_tr_exit_ready(14, 5153, Some(true), Some(false), Some(false), true, 4000, 3500));
+    assert!(!svooc_tr_exit_ready(14, 5153, Some(false), Some(true), Some(false), true, 4000, 3500));
 
     let caps_all = PlatformCaps {
         has_ufcs_curr: true,
@@ -7591,6 +7602,47 @@ fn test_svooc_tr_audit_fixes_restore_retry_pre_ap_seen_and_self_limits() {
     write_sv_ap(106);
     let (fresh_ok, _, _) = ctl_r.poll_svooc_renegotiation(FastProto::Svooc, pre_ap_seen, 100, 20);
     assert!(fresh_ok, "fresh ap_seen (106 > 105) at ct=14 && vbus=9100 must succeed");
+
+    // 3b. PKJ110 vooc_online_keep soft-exit sequence: ct stays 14 while vbus drops to 5153mV;
+    //     must wait while vooc_online_keep=1 and succeed once check_charger_out_work clears keep -> 0.
+    let head_keep = ",batt_temp,shell_temp,vbat_mv,vbat_min_mv,ibat_ma,batt_soc,ui_soc,wired_online,charge_type,notify_code,wired_ibus_ma,wired_vbus_mv,smooth_soc,led_on,fv_mv,fcc_ma,wired_icl_ma,mmi_chg,batt_soh,batt_rm,batt_fcc,vooc_online,vooc_started,vooc_charging,vooc_online_keep\n";
+    fs::write(&env.head_file, head_keep).unwrap();
+    let write_keep_row = |vbus: i64, started: u8, charging: u8, keep: u8| {
+        let row = format!(
+            ",366,360,4246,4240,-1077,19,19,1,14,0,1077,{},19,0,4560,9100,2000,1,100,1100,6100,1,{},{},{}\n",
+            vbus, started, charging, keep
+        );
+        fs::write(&env.content_file, row).unwrap();
+    };
+    write_keep_row(8637, 1, 1, 1);
+    let parsed_active = crate::sys::read_battery_log(&env).unwrap();
+    assert_eq!(parsed_active.vooc_started, Some(true));
+    assert_eq!(parsed_active.vooc_charging, Some(true));
+    assert_eq!(parsed_active.vooc_online_keep, Some(true));
+    // Stay in ct=14, vbus=5153, started=0, charging=0, keep=1 -> must NOT exit early
+    write_keep_row(5153, 0, 0, 1);
+    let (early_ok, _) = ctl_r.wait_svooc_soft_exit_with_fallback(80, 15, 10, 3500);
+    assert!(!early_ok, "must wait while vooc_online_keep=1 before check_charger_out_work finishes");
+    // Transition keep: 1 -> 0 in background while ct stays 14 -> must succeed promptly
+    let content_bg2 = env.content_file.clone();
+    let bg2 = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(35));
+        let row = ",361,360,3890,3888,-1077,19,19,1,14,0,1077,5153,19,0,4560,9100,2000,1,100,1100,6100,1,0,0,0\n";
+        fs::write(&content_bg2, row).unwrap();
+    });
+    let (keep_ok, keep_batt) = ctl_r.wait_svooc_soft_exit_with_fallback(500, 15, 20, 3500);
+    bg2.join().unwrap();
+    assert!(keep_ok, "PKJ110 soft exit (ct=14, vbus=5153, keep 1->0) must succeed");
+    assert_eq!(keep_batt.unwrap().vooc_online_keep, Some(false));
+
+    // 3c. Fallback path when vooc_* columns are missing: sustained low VBUS passes, HV times out
+    fs::write(&env.head_file, head).unwrap();
+    write_batt(14, 5153);
+    let (fb_ok, _) = ctl_r.wait_svooc_soft_exit_with_fallback(400, 15, 15, 60);
+    assert!(fb_ok, "sustained low-VBUS fallback must pass when vooc_* columns are absent");
+    write_batt(14, 8900);
+    let (hv_ok, _) = ctl_r.wait_svooc_soft_exit_with_fallback(80, 15, 15, 40);
+    assert!(!hv_ok, "high VBUS (>=6000mV) must never satisfy soft-exit fallback");
 
     // 4. Stage 2 HV exit timeout (renego=0 while still ct=14 && vbus=8900) keeps Active & thermal.ith_cur
     ctl_r.engine.session.thermal.ith_cur = 6500;

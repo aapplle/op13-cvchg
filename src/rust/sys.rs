@@ -484,6 +484,9 @@ pub struct BatteryLog {
     pub batt_rm: i64,
     pub batt_fcc: i64,
     pub batt_soh: i64,
+    pub vooc_started: Option<bool>,
+    pub vooc_charging: Option<bool>,
+    pub vooc_online_keep: Option<bool>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -1524,6 +1527,7 @@ pub fn read_battery_log(env: &SysEnv) -> Option<BatteryLog> {
     };
 
     let batt_rm = parse_i64_strict(get("batt_rm")).filter(|&v| v >= 0).unwrap_or(0);
+    let opt_bool = |name: &str| -> Option<bool> { parse_i64_strict(get(name)).map(|v| v != 0) };
 
     Some(BatteryLog {
         vbat_mv,
@@ -1542,6 +1546,9 @@ pub fn read_battery_log(env: &SysEnv) -> Option<BatteryLog> {
         batt_rm,
         batt_fcc: parse_i64_strict(get("batt_fcc")).unwrap_or(0),
         batt_soh: parse_i64_strict(get("batt_soh")).unwrap_or(0),
+        vooc_started: opt_bool("vooc_started"),
+        vooc_charging: opt_bool("vooc_charging"),
+        vooc_online_keep: opt_bool("vooc_online_keep"),
     })
 }
 

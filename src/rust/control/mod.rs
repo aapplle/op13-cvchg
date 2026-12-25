@@ -117,11 +117,47 @@ pub(crate) enum TimerResetPoll {
     CompetingProto,
 }
 
+/// Minimum sustained low-VBUS (`< 6000 mV`) duration when `charge_type` stays `14`
+/// without `vooc_online_keep: 1 -> 0` confirmation (covers 3.0s `oplus_vooc_check_charger_out_work` + 500ms margin).
+pub(crate) const SVOOC_EXIT_LOW_VBUS_FALLBACK_MS: u64 = 3_500;
+
 /// Pure predicate for Stage 2 of AP-SVOOC `VOOC_DISABLE` soft exit:
-/// ensures `oplus_vooc_fastchg_exit` AND 3.0s delayed `oplus_vooc_check_charger_out_work`
-/// have both completed (`charge_type != 14 && vbus < 6000 mV`).
-pub(crate) const fn svooc_tr_exit_ready(ct: i64, vbus: i64) -> bool {
-    ct != ActiveProto::Svooc.chgtype() && vbus < 6000
+/// - Classic path: `charge_type != 14 && vbus < 6000 mV`
+/// - `vooc_online_keep` soft-exit path (`oplus_vooc_check_charger_out_work` on ColorOS `oplus_chg_v2.ko`):
+///   when the cable stays plugged in, `charge_type` stays `14`, `oplus_vooc_fastchg_exit` clears
+///   `vooc_started=0` & `vooc_charging=0` and drops `vbus < 6000 mV`, and 3.0s later
+///   `check_charger_out_work` clears `vooc_online_keep: 1 -> 0`.
+/// - Fallback path (for missing `vooc_*` columns or variants that never toggle `vooc_online_keep`):
+///   `vbus < 6000 mV` sustained for `>= fallback_ms` while `vooc_started != Some(true)` and
+///   `vooc_charging != Some(true)`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) const fn svooc_tr_exit_ready(
+    ct: i64,
+    vbus: i64,
+    vooc_started: Option<bool>,
+    vooc_charging: Option<bool>,
+    vooc_online_keep: Option<bool>,
+    saw_online_keep_true: bool,
+    low_vbus_elapsed_ms: u64,
+    fallback_ms: u64,
+) -> bool {
+    if vbus >= 6000 {
+        return false;
+    }
+    if ct != ActiveProto::Svooc.chgtype() {
+        return true;
+    }
+    if saw_online_keep_true
+        && matches!(
+            (vooc_started, vooc_charging, vooc_online_keep),
+            (Some(false), Some(false), Some(false))
+        )
+    {
+        return true;
+    }
+    low_vbus_elapsed_ms >= fallback_ms
+        && !matches!(vooc_started, Some(true))
+        && !matches!(vooc_charging, Some(true))
 }
 
 /// Pure symmetric evaluator for post-reset polling (renegotiation & competing CPA crosstalk).
@@ -1108,17 +1144,35 @@ impl Controller {
 
     /// Stage 2 helper: poll until AP-VOOCPHY exits and 3.0s `check_charger_out_work` completes.
     pub(crate) fn wait_svooc_soft_exit(&self, budget_ms: u64, step_ms: u64, settle_ms: u64) -> (bool, Option<BatteryLog>) {
+        self.wait_svooc_soft_exit_with_fallback(
+            budget_ms,
+            step_ms,
+            settle_ms,
+            SVOOC_EXIT_LOW_VBUS_FALLBACK_MS,
+        )
+    }
+
+    pub(crate) fn wait_svooc_soft_exit_with_fallback(
+        &self,
+        budget_ms: u64,
+        step_ms: u64,
+        settle_ms: u64,
+        fallback_ms: u64,
+    ) -> (bool, Option<BatteryLog>) {
         if self.env.dry_run {
             return (true, None);
         }
         let mut exit_ok = false;
         let mut latest_batt = None;
         let mut offline_hits = 0u32;
+        let mut saw_online_keep_true = self.engine.batt.vooc_online_keep == Some(true);
+        let mut low_vbus_since: Option<u64> = None;
         let exit_start = now_ms();
         while now_ms().saturating_sub(exit_start) < budget_ms
             && !STOP_REQUESTED.load(Ordering::Relaxed)
         {
             sleep_interruptible(step_ms);
+            let now = now_ms();
             let usb_onl = self.read_usb_online_opt();
             if let Some(b) = self.fetch_valid_batt() {
                 let (onl, ct, vbus) = (b.wired_online, b.charge_type, b.wired_vbus_mv);
@@ -1126,7 +1180,27 @@ impl Controller {
                 if timer_reset_poll_should_break(usb_onl, onl, &mut offline_hits) {
                     break;
                 }
-                if onl == 1 && svooc_tr_exit_ready(ct, vbus) {
+                if b.vooc_online_keep == Some(true) {
+                    saw_online_keep_true = true;
+                }
+                if onl == 1 && vbus < 6000 {
+                    low_vbus_since.get_or_insert(now);
+                } else {
+                    low_vbus_since = None;
+                }
+                let low_vbus_elapsed_ms = low_vbus_since.map_or(0, |t0| now.saturating_sub(t0));
+                if onl == 1
+                    && svooc_tr_exit_ready(
+                        ct,
+                        vbus,
+                        b.vooc_started,
+                        b.vooc_charging,
+                        b.vooc_online_keep,
+                        saw_online_keep_true,
+                        low_vbus_elapsed_ms,
+                        fallback_ms,
+                    )
+                {
                     exit_ok = true;
                     break;
                 }
@@ -1198,7 +1272,7 @@ impl Controller {
 
     /// 4-stage AP-SVOOC soft Timer Reset (`VOOC_DISABLE=1 -> 0`): never touches `mmi_chg`.
     /// Stage 1: release `svooc_ibus_ma`/`svooc_full_hook` (keep `svooc_init_cap_ma`), isolate `UFCS_DISABLE` + `PPS_DISABLE`.
-    /// Stage 2: force `VOOC_DISABLE=1` and wait for `ct != 14 && vbus < 6000` (covers 3.0s `check_charger_out_work`) + 500ms settle (8000ms cap).
+    /// Stage 2: force `VOOC_DISABLE=1` and wait for soft exit (`vbus < 6000` with `ct != 14`, or `ct == 14` with `vooc_started=0`, `vooc_charging=0`, `vooc_online_keep: 1->0` / 3.5s fallback) + 500ms settle (8000ms cap).
     /// Stage 3: sample `pre_ap_seen` AFTER exit settles, release only `VOOC_DISABLE`, and poll up to 12s for `ct == 14 && vbus > 7000 && ap_seen > pre_ap_seen`.
     /// Stage 4: restore competing disables and commit outcome (`renego=0` exits to `Idle` if dropped, or keeps `Active` if still HV `ct==14`, and latches session).
     pub(crate) fn run_svooc_disable_timer_reset_io(&mut self, tr_proto: ActiveProto, reason: &str) {
@@ -1241,12 +1315,21 @@ impl Controller {
 
         let (exit_ok, exit_batt) = self.wait_svooc_soft_exit(8000, 250, 500);
         let exit_ms = now_ms().saturating_sub(t_start);
+        let exit_b = exit_batt.as_ref().unwrap_or(&self.engine.batt);
+        let fmt_opt_b = |o: Option<bool>| match o {
+            Some(true) => "1",
+            Some(false) => "0",
+            None => "-",
+        };
         log_line(&format!(
-            "TIMER_RESET svooc_exit ok={} ms={} ct={} vbus={}",
+            "TIMER_RESET svooc_exit ok={} ms={} ct={} vbus={} started={} charging={} keep={}",
             u8::from(exit_ok),
             exit_ms,
-            exit_batt.map_or(self.engine.batt.charge_type, |b| b.charge_type),
-            exit_batt.map_or(self.engine.batt.wired_vbus_mv, |b| b.wired_vbus_mv)
+            exit_b.charge_type,
+            exit_b.wired_vbus_mv,
+            fmt_opt_b(exit_b.vooc_started),
+            fmt_opt_b(exit_b.vooc_charging),
+            fmt_opt_b(exit_b.vooc_online_keep),
         ));
         if !exit_ok {
             self.restore_temp_proto_disable();
