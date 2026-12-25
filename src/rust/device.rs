@@ -1426,6 +1426,9 @@ pub fn run_recon(env: &SysEnv) -> String {
         "selected_ko={:?}\n",
         select_ko_for_kernel(&env.mod_dir, &osrel)
     ));
+    if let Some(ko_err) = read_trimmed(&env.ko_last_err_file()).filter(|s| !s.is_empty()) {
+        out.push_str(&format!("ko_last_err={}\n", ko_err));
+    }
     for p in &[
         "puc_stat",
         "full_stat",

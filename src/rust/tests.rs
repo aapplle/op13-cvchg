@@ -33,7 +33,8 @@ use crate::device::{
 use crate::netlink::uevent_is_power_supply;
 use crate::power::{cap_for_proto_with_imax, cap_from_power};
 use crate::service::{
-    cgroup_needs_detach, ko_guard_signature, plan_ko_load, should_skip_insmod,
+    cgroup_needs_detach, classify_insmod_error, clear_ko_last_err, harden_ko_sysfs_dir,
+    ko_guard_signature, plan_ko_load, record_ko_last_err, should_skip_insmod,
     wait_child_interruptible, KoLoadPlan,
 };
 use crate::sys::{
@@ -1969,6 +1970,7 @@ fn test_op13_pjz110_snapshot_zero_regression() {
         "PLC_BYPASS=0\n",
         "PLC_STATUS=2\n",
         "HOOK_LOADED=1\n",
+        "KO_LAST_ERR=\n",
         "FULL_HOOK=0\n",
         "LADDER_HOOK=0\n",
         "WARM_HOOK=0\n",
@@ -8510,6 +8512,133 @@ fn test_batt_cycle_export_and_waiting_hv_phase_label() {
     assert_eq!(classify_idle_phase(1, 8, 8600), "idle");
     assert_eq!(classify_idle_phase(0, 15, 5189), "idle");
     assert_eq!(classify_idle_phase(1, 4, 5189), "idle");
+
+    let _ = fs::remove_dir_all(base);
+}
+
+#[test]
+fn test_insmod_error_classification_and_ko_sysfs_hardening() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let osrel = "6.12.69-android16-6-gdeadbeef-4k";
+
+    // 1. module_layout CRC mismatch (dmesg priority over stderr)
+    let (code, reason) = classify_insmod_error(
+        "insmod: failed to load cvchg.ko: Invalid argument",
+        "[  12.3] cvchg: disagrees about version of symbol module_layout\n",
+        osrel,
+    );
+    assert_eq!(code, "kmi_layout_mismatch");
+    assert!(reason.contains("module_layout") && reason.contains(osrel), "{}", reason);
+
+    // 2. Protected symbol & Unknown symbol (including adjacent GKI Protected symbol line)
+    let (code, reason) = classify_insmod_error(
+        "insmod: failed: Unknown symbol in module",
+        "[  14.1] Protected symbol: kmalloc_caches\n[  14.1] cvchg: Unknown symbol kmalloc_caches (err -13)\n[  14.1] cvchg: Unknown symbol foo_missing (err -2)\n",
+        osrel,
+    );
+    assert_eq!(code, "missing_or_protected_symbol");
+    assert!(reason.contains("kmalloc_caches"), "{}", reason);
+    assert!(reason.contains("foo_missing"), "{}", reason);
+
+    // 3. Protected symbol directly on cvchg line
+    let (code, reason) = classify_insmod_error(
+        "",
+        "[  15.0] cvchg: Protected symbol: register_kretprobe\n",
+        osrel,
+    );
+    assert_eq!(code, "missing_or_protected_symbol");
+    assert!(reason.contains("register_kretprobe"), "{}", reason);
+
+    // 4. vermagic mismatch
+    let (code, reason) = classify_insmod_error(
+        "insmod: Exec format error",
+        "[  16.0] cvchg: version magic '6.6.118-android15-8' should be '6.12.69-android16-6'\n",
+        osrel,
+    );
+    assert_eq!(code, "vermagic_mismatch");
+    assert!(reason.contains("version magic") && reason.contains(osrel), "{}", reason);
+
+    // 5. non-module_layout symbol CRC mismatch
+    let (code, reason) = classify_insmod_error(
+        "",
+        "[  17.0] cvchg: disagrees about version of symbol register_kprobe\n",
+        osrel,
+    );
+    assert_eq!(code, "symbol_crc_mismatch");
+    assert!(reason.contains("register_kprobe"), "{}", reason);
+
+    // 6. Unrelated module dmesg lines & sensitive androidboot lines must be ignored -> stderr fallback
+    let (code, reason) = classify_insmod_error(
+        "insmod: failed to load cvchg.ko: Exec format error",
+        "[   0.0] Kernel command line: androidboot.serialno=SECRET123 cvchg=1\n[  18.0] other_mod: Unknown symbol bar_sym (err -2)\n",
+        osrel,
+    );
+    assert_eq!(code, "invalid_format");
+    assert!(!reason.contains("SECRET123") && !reason.contains("bar_sym"), "{}", reason);
+
+    let (code, _) = classify_insmod_error("invalid module format", "", osrel);
+    assert_eq!(code, "invalid_format");
+
+    // 7. Permission denied / Required key not available
+    let (code, _) = classify_insmod_error("insmod: Permission denied", "", osrel);
+    assert_eq!(code, "permission_or_sig");
+    let (code, _) = classify_insmod_error("Required key not available", "", osrel);
+    assert_eq!(code, "permission_or_sig");
+
+    // 8. File exists
+    let (code, _) = classify_insmod_error("insmod: init_module failed: File exists", "", osrel);
+    assert_eq!(code, "already_loaded");
+
+    // 9. Unknown & empty stderr
+    let (code, reason) = classify_insmod_error("strange error\nline2", "", osrel);
+    assert_eq!(code, "unknown");
+    assert_eq!(reason, "strange error line2");
+    let (code, reason) = classify_insmod_error("", "", osrel);
+    assert_eq!(code, "unknown");
+    assert!(reason.contains("dmesg"), "{}", reason);
+
+    // 10. harden_ko_sysfs_dir sets 0700 on both /sys/module/cvchg and /sys/module/cvchg/parameters
+    let (base, mut env) = make_temp_env("ko_harden_and_err");
+    let sys_mod_dir = base.join("sys_module_cvchg");
+    let sys_param_dir = sys_mod_dir.join("parameters");
+    fs::create_dir_all(&sys_param_dir).unwrap();
+    fs::set_permissions(&sys_mod_dir, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::set_permissions(&sys_param_dir, fs::Permissions::from_mode(0o755)).unwrap();
+    env.cvchg_param_dir = sys_param_dir.clone();
+
+    env.dry_run = true;
+    harden_ko_sysfs_dir(&env);
+    assert_eq!(fs::metadata(&sys_mod_dir).unwrap().permissions().mode() & 0o777, 0o755);
+    assert_eq!(fs::metadata(&sys_param_dir).unwrap().permissions().mode() & 0o777, 0o755);
+
+    env.dry_run = false;
+    harden_ko_sysfs_dir(&env);
+    assert_eq!(fs::metadata(&sys_mod_dir).unwrap().permissions().mode() & 0o777, 0o700);
+    assert_eq!(fs::metadata(&sys_param_dir).unwrap().permissions().mode() & 0o777, 0o700);
+
+    // 11. KO_LAST_ERR persistence, exposure in LIVE_STATUS + recon, and cleanup on success
+    record_ko_last_err(&env, "kmi_layout_mismatch", "module_layout CRC mismatch\nsecond");
+    let (rc1, st1) = dispatch_webui(&env, &["status".into()]);
+    assert_eq!(rc1, 0);
+    assert!(
+        st1.contains("KO_LAST_ERR=kmi_layout_mismatch: module_layout CRC mismatch second\n"),
+        "{}",
+        st1
+    );
+    let recon1 = run_recon(&env);
+    assert!(
+        recon1.contains("ko_last_err=kmi_layout_mismatch: module_layout CRC mismatch second\n"),
+        "{}",
+        recon1
+    );
+
+    clear_ko_last_err(&env);
+    let (rc2, st2) = dispatch_webui(&env, &["status".into()]);
+    assert_eq!(rc2, 0);
+    assert!(st2.contains("KO_LAST_ERR=\n"), "{}", st2);
+    let recon2 = run_recon(&env);
+    assert!(!recon2.contains("ko_last_err="), "{}", recon2);
 
     let _ = fs::remove_dir_all(base);
 }

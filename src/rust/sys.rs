@@ -424,6 +424,10 @@ impl SysEnv {
     pub fn ko_guard_file(&self) -> PathBuf {
         self.log_dir.join(".ko_insmod_pending")
     }
+
+    pub fn ko_last_err_file(&self) -> PathBuf {
+        self.log_dir.join(".ko_last_err")
+    }
 }
 
 fn first_existing_candidate<P: AsRef<Path>>(candidates: &[P]) -> Option<PathBuf> {

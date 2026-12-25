@@ -218,6 +218,7 @@ pub fn cmd_status(env: &SysEnv) -> String {
     let pids = find_module_pids_fast(env);
 
     let hook_ld = u8::from(cvchg_loaded(env));
+    let ko_last_err = read_trimmed(&env.ko_last_err_file()).unwrap_or_default();
     let read_hook = |name: &str| -> u8 {
         u8::from(parse_kernel_bool(
             &read_trimmed(&env.cvchg_param_dir.join(name)).unwrap_or_default(),
@@ -632,6 +633,7 @@ pub fn cmd_status(env: &SysEnv) -> String {
     out.push_str(&format!("PLC_BYPASS={}\n", u8::from(plc_active)));
     out.push_str(&format!("PLC_STATUS={}\n", plc_status));
     out.push_str(&format!("HOOK_LOADED={}\n", hook_ld));
+    out.push_str(&format!("KO_LAST_ERR={}\n", ko_last_err));
     out.push_str(&format!("FULL_HOOK={}\n", hook_full));
     out.push_str(&format!("LADDER_HOOK={}\n", hook_ladder));
     out.push_str(&format!("WARM_HOOK={}\n", hook_warm));
