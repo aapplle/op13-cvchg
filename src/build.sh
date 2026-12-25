@@ -281,12 +281,51 @@ verify_rust_bin() {
     echo "   AArch64 static OK ($(stat -c%s "$bin_path") B)"
 }
 
+verify_rust_arch_invariants() {
+    local fail=0
+    local pure_files=(
+        "$REPO_ROOT/src/rust/control/engine.rs"
+        "$REPO_ROOT/src/rust/control/pid.rs"
+        "$REPO_ROOT/src/rust/control/proto.rs"
+        "$REPO_ROOT/src/rust/control/arbiter.rs"
+        "$REPO_ROOT/src/rust/control/thermal.rs"
+    )
+    local f hits
+    for f in "${pure_files[@]}"; do
+        [ -f "$f" ] || continue
+        hits="$(sed 's|//.*||' "$f" | grep -nE '\b(std::fs|std::thread|std::process|SysEnv)\b|\b(now_ms|vset|cv_set)[[:space:]]*\(|\b(println|eprintln)!' || true)"
+        if [ -n "$hits" ]; then
+            echo "架构门禁失败: 纯决策模块 $(basename "$f") 禁止 I/O / 时钟 / SysEnv 依赖:" >&2
+            printf '%s\n' "$hits" >&2
+            fail=1
+        fi
+    done
+
+    while IFS= read -r -d '' f; do
+        case "$(basename "$f")" in
+            tests.rs|sim.rs|replay.rs) continue ;;
+        esac
+        hits="$(sed 's|//.*||' "$f" | grep -nE 'allow\([^)]*(too_many_arguments|dead_code)' || true)"
+        if [ -n "$hits" ]; then
+            echo "架构门禁失败: 生产源码 ${f#"$REPO_ROOT"/} 禁止 allow(too_many_arguments/dead_code):" >&2
+            printf '%s\n' "$hits" >&2
+            fail=1
+        fi
+    done < <(find "$REPO_ROOT/src/rust" -type f -name '*.rs' -print0)
+
+    if [ "$fail" -ne 0 ]; then
+        exit 1
+    fi
+    echo "-- 架构不变量门禁 OK (纯决策模块 0 I/O, 生产代码 0 allow(too_many_arguments/dead_code)) --"
+}
+
 build_rust_bin() {
     command -v cargo >/dev/null 2>&1 || {
         echo "错误: 未找到 cargo，请先安装 Rust 工具链" >&2
         exit 1
     }
     verify_version_consistency
+    verify_rust_arch_invariants
     echo "== 构建与测试 Rust 统一主控 (cvchg) =="
     cd "$REPO_ROOT"
     cargo test --locked

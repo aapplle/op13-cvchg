@@ -16,7 +16,15 @@
 - 本地排障日志与基线文档：`/.local/issue/`、`/.local/报告/`（不入库）。
 
 ## 3. 常用验证与构建命令
-- 仅编译/测试 Rust 静态主控（含 `cargo test` + `clippy -D warnings`）：`./src/build.sh --rust`
+- 仅编译/测试 Rust 静态主控（含架构门禁 + `cargo test` + `clippy -D warnings`）：`./src/build.sh --rust`
 - 编译内核模块并校验 ELF/CRC：`./src/build.sh`
 - 仅校验打包门禁与生成 zip：`./src/build.sh --pack-only`
 - 构建并打包全量（Rust 静态二进制 + `cvchg.ko` + 全部门禁）：`./src/build.sh --all --pack`
+
+## 4. 核心架构不变量与开发红线
+以下约束由 `src/build.sh --rust` 机械门禁与代码审阅共同保障，后续修 Bug 或新增特性必须遵守：
+- **纯决策引擎 vs 薄声明式 I/O 外壳**：`src/rust/control/{engine,pid,proto,arbiter,thermal}.rs` 严禁引入 `std::fs`/`std::thread`/`std::process`/`SysEnv`/`now_ms()`/`println!`/`vset`/`cv_set`；外部观测经 `TickObs` 注入，硬件状态经 `DesiredHw` 交由 `control/mod.rs` 的 `HwReconciler` 幂等对账，纯 I/O 日志节流与硬件自愈留在 `HwReconciler`；同拍读取同一 procfs/sysfs 节点须单次读取、同一快照解析。
+- **互斥 ADT 状态归属**：顶层相位收敛于 `ChargePhase`；仅在 `Active` 期间存活的状态一律归属 `ActiveSession`（离 `Active` 或切协议自动析构，禁止放入 `SessionMemory` 再多点手工清零）；`SessionMemory` 仅存跨重接管记忆，且涉及多协议的锁存（如 `tr_latched_mask`）须按 `FastProto` 位隔离互不串扰。
+- **协议策略收口与纯 Tracker 化**：协议差异统一收口在 `control/proto.rs` 的 `FastProto` 穷举 `match`；时间窗/防抖判定（如软退栈、峰值、验收、满充）收敛为小型纯状态结构体（接收 `&BatteryLog`/强类型样本 + 虚拟 `now_ms`），不在阻塞 I/O 循环中散落状态变量。
+- **零参数膨胀与零兼容壳**：生产代码保持 `0` 处 `#[allow(clippy::too_many_arguments)]` 与 `0` 处 `#[allow(dead_code)]`；多参优先封装强类型结构体入参，禁止新增 `*_with_ctx`/`*_with_*` 双签名兼容壳或仅供单测的 `Controller` 后门。
+- **闭环验证与提交隔离**：核心控制逻辑变更须配套补齐 `control/sim.rs` 闭环仿真或确定性虚拟时钟单测，并跑通 `./src/build.sh --rust`（含真实 CSV 离线回放与 `clippy -D warnings`）；架构重构、单点修 Bug 与发版准备保持原子独立提交。
