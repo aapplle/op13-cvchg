@@ -211,7 +211,9 @@ pub(crate) fn plan_ko_load(env: &SysEnv, osrel: &str, ctl_running: bool) -> KoLo
         };
     }
     let ko_path = match &sel {
-        KoSelection::MatchedKmi { path, .. } | KoSelection::LegacyFallback { path } => path,
+        KoSelection::MatchedKmi { path, .. }
+        | KoSelection::LegacyFallback { path }
+        | KoSelection::VermagicFallback { path, .. } => path,
         KoSelection::MajorMismatch { .. } | KoSelection::NoneAvailable { .. } => {
             return KoLoadPlan::KeepStale {
                 loaded_abi: loaded,
@@ -611,6 +613,18 @@ fn insmod_selected_ko(env: &SysEnv, log_path: &Path, osrel: &str, sel: KoSelecti
     let ko_guard = env.ko_guard_file();
     match sel {
         KoSelection::MatchedKmi { path, kmi } => {
+            run_insmod_with_guard(env, log_path, osrel, &path, Some(&kmi));
+        }
+        KoSelection::VermagicFallback { path, kmi } => {
+            append_log(
+                log_path,
+                &format!(
+                    "custom kernel osrel={} has no GKI KMI token; matched {} by vermagic (kmi={})",
+                    osrel,
+                    path.display(),
+                    kmi
+                ),
+            );
             run_insmod_with_guard(env, log_path, osrel, &path, Some(&kmi));
         }
         KoSelection::LegacyFallback { path } => {
