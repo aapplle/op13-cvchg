@@ -54,7 +54,7 @@ cvchg/
 ├── README.md           # 本文档
 ├── bin/
 │   ├── cvchg           # 纯静态 AArch64 Rust 统一二进制
-│   ├── ko/<kmi>.ko     # 多世代 GKI KMI 内核模块（6.1/6.6/6.12-5/6.12-6/6.18 自动路由）
+│   ├── ko/<kmi>.ko     # 多世代 GKI KMI 内核模块（6.1/6.6/6.12-5/6.12-6/6.18 自动路由；自定义内核名无 androidN 代际时按 vermagic 主次版本+页大小回退匹配）
 │   └── webui.sh        # 命令行兼容薄包装 -> exec bin/cvchg webui
 └── webroot/            # 零构建模块化 WebUI（index.html / style.css / 10 个 js/*.js，?v=118）
 ```

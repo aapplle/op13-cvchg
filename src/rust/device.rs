@@ -1580,6 +1580,13 @@ pub enum KoSelection {
     LegacyFallback {
         path: PathBuf,
     },
+    /// Custom/third-party kernel whose `uname -r` carries no GKI `android<N>-<GEN>` token,
+    /// matched to `bin/ko/<kmi>.ko` by the module's own `vermagic` (major.minor + page-size
+    /// suffix) instead of by the kernel release name.
+    VermagicFallback {
+        path: PathBuf,
+        kmi: String,
+    },
     MajorMismatch {
         path: PathBuf,
         ko_ver: String,
@@ -1590,9 +1597,92 @@ pub enum KoSelection {
     },
 }
 
+/// Page-size suffix of a `.ko` filename stem or `uname -r` string (`16k` vs default `4k`).
+fn page_size_suffix(s: &str) -> &'static str {
+    if s.contains("-16k") {
+        "16k"
+    } else {
+        "4k"
+    }
+}
+
+/// Full `major.minor.patch` triple of a kernel release / vermagic release token.
+fn parse_kernel_triple(s: &str) -> Option<(u32, u32, u32)> {
+    let first = s.trim().split([' ', '-']).next()?;
+    let mut it = first.split('.');
+    let maj: u32 = it.next()?.parse().ok()?;
+    let min: u32 = it.next()?.parse().ok()?;
+    let patch: u32 = it.next()?.parse().ok()?;
+    Some((maj, min, patch))
+}
+
+/// Match a custom-kernel `osrelease` (no GKI `android<N>-<GEN>` token) against the bundled
+/// `bin/ko/*.ko` modules by their own `vermagic`: the module must be built for the same
+/// major.minor **and** page size as the running kernel, then ranked by how closely its
+/// release matches (exact release > same major.minor.patch > same major.minor only).
+/// Returns `None` when nothing matches (callers keep userspace-only degradation) or when
+/// several modules tie at the best rank, so we never guess between ambiguous candidates.
+fn select_ko_by_vermagic(mod_dir: &Path, osrelease: &str) -> Option<(PathBuf, String)> {
+    let kern_mm = parse_kernel_major_minor(osrelease)?;
+    let kern_triple = parse_kernel_triple(osrelease);
+    let kern_page = page_size_suffix(osrelease);
+    let entries = fs::read_dir(mod_dir.join("bin/ko")).ok()?;
+    let mut best: Option<(PathBuf, String)> = None;
+    let mut best_score = 0u8;
+    let mut tied = false;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|s| s.to_str()) != Some("ko") {
+            continue;
+        }
+        let stem = match path.file_stem().and_then(|s| s.to_str()) {
+            Some(s) => s.to_string(),
+            None => continue,
+        };
+        // The bundled file name carries the GKI page-size suffix explicitly; fall back to
+        // the module's own vermagic when a hand-built file omits it.
+        let vm = match read_ko_vermagic(&path) {
+            Some(v) => v,
+            None => continue,
+        };
+        let vm_release = vm.split_whitespace().next().unwrap_or("");
+        if parse_kernel_major_minor(vm_release) != Some(kern_mm) {
+            continue;
+        }
+        let page = if page_size_suffix(&stem) == "16k" || page_size_suffix(&vm) == "16k" {
+            "16k"
+        } else {
+            "4k"
+        };
+        if page != kern_page {
+            continue;
+        }
+        let score = if vm_release == osrelease.trim() {
+            3
+        } else if kern_triple.is_some() && parse_kernel_triple(vm_release) == kern_triple {
+            2
+        } else {
+            1
+        };
+        if score > best_score {
+            best_score = score;
+            best = Some((path, stem));
+            tied = false;
+        } else if score == best_score {
+            tied = true;
+        }
+    }
+    if tied {
+        return None;
+    }
+    best
+}
+
 /// Select the safest `.ko` to load for `osrelease`:
 /// 1. Prefer `bin/ko/<kmi>.ko` when the kernel's GKI KMI matches exactly;
-/// 2. Fall back to legacy `bin/cvchg.ko` ONLY if its major.minor matches the running kernel
+/// 2. For custom kernels without a GKI KMI token, match `bin/ko/*.ko` by `vermagic`
+///    (major.minor + page size);
+/// 3. Fall back to legacy `bin/cvchg.ko` ONLY if its major.minor matches the running kernel
 ///    (prevents cross-major insmod such as 6.6 `.ko` on a 6.12 phone).
 pub fn select_ko_for_kernel(mod_dir: &Path, osrelease: &str) -> KoSelection {
     let kmi = parse_kmi_key(osrelease);
@@ -1604,6 +1694,11 @@ pub fn select_ko_for_kernel(mod_dir: &Path, osrelease: &str) -> KoSelection {
                 kmi: k.clone(),
             };
         }
+    } else if let Some((path, matched_kmi)) = select_ko_by_vermagic(mod_dir, osrelease) {
+        return KoSelection::VermagicFallback {
+            path,
+            kmi: matched_kmi,
+        };
     }
 
     let legacy = mod_dir.join("bin/cvchg.ko");

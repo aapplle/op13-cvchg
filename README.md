@@ -90,6 +90,7 @@
 ### 多机型侦察与云端编译
 
 - **新机型自助侦察（只读脱敏）**：在 Root 设备安装后打开诊断页「硬件侦察」或执行 `/data/adb/modules/cvchg/bin/cvchg recon`，一次性采集 `uname -r` / KMI、1S/2S 拓扑、原厂 `fv_mv`、votable 节点、GKI 核心符号 CRC 与 `oplus_chg_v2.ko` kprobe 符号状态。
+- **自定义 / 第三方内核的 `.ko` 回退**：`uname -r` 不含 GKI `android<N>-<GEN>` 代际 token 时，守护进程不再直接降级纯用户态，而是按 `bin/ko/*.ko` 自身的 `vermagic` 匹配同主次版本 + 同页大小（`-4k`/`-16k`）的模块加载，精确 release > 同 patch > 仅同主次版本排序，多个候选并列时拒绝猜测并保持纯用户态降级。
 - **GitHub Actions 云端多 KMI 矩阵**：[.github/workflows/build.yml](.github/workflows/build.yml) 自动构建 `6.6-android15-8-4k`、`6.12-android16-6-4k`、`6.12-android16-5-4k`（正式）及 `6.1-android14-11-4k`、`6.18-android17-5-4k`（实验性）。打 `v*` tag 发版时自动校验 `release-notes/<TAG>.md`、拼接 KMI 矩阵与 SHA256、发布 GitHub Release（含 `-` 后缀标为 Pre-release），并部署 `update.json` / `changelog.md` / zip 至 Cloudflare Pages（正式版与 prerelease 均推送，用户可在管理器自行选择是否升级）。
 
 门禁强校验项：
